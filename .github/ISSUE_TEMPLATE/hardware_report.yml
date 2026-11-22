@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Kalkan has only been tested under QEMU so far, so every report from real hardware is valuable — including "it did not boot".
-        Kalkan prints to the first serial port (COM1, 115200 baud); without one you will not see output yet.
+        Kalkan shows its log on the screen and on the first serial port (COM1, 115200 baud). A photo of the screen is a fine report.
   - type: input
     id: machine
     attributes:
@@ -36,7 +36,8 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: Serial log
+      label: What the screen or the serial log showed
+      description: The last lines are the most useful. You can also attach a photo.
       render: text
   - type: input
     id: version

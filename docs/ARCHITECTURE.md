@@ -66,6 +66,7 @@ systems, servers) is meant to live in user space.
 | Kernel stack (64 KiB) + 4 IST stacks (16 KiB: #DF, NMI, #MC, #DB) | `RW-` NX, guard page between each | random PML4 slot + random offset |
 | Heap (64 GiB virtual) | `RW-` NX | random PML4 slot + random offset |
 | Local APIC (xAPIC mode only; in x2APIC mode its registers are MSRs and nothing is mapped) | `RW-` NX, uncached | random PML4 slot + random offset |
+| Framebuffer of the screen console (if the machine has one) | `RW-` NX, write-combining | same slot, random offset |
 
 The heap's top-level page-table entry is created at boot, so every address space
 created later shares it. No kernel mapping has the `USER` bit.
@@ -119,6 +120,35 @@ The kernel **never dereferences a user pointer**. `AddressSpace::copy_from_user`
 validates the range against the user window, walks the page tables of the target
 address space, requires every page to be present and user-accessible, and copies
 through the direct map. SMAP therefore stays enabled permanently.
+
+## Console
+
+The kernel log goes to the first serial port and, if the bootloader hands over a
+32-bit framebuffer, to the screen (`kernel/src/arch/x86_64/fbcon.rs`). The screen
+console starts as the very first thing at boot — through the bootloader's
+mapping — so that even a refusal to boot ("CPU lacks mandatory protection ...")
+is visible on a machine without a serial port. It later continues on the kernel's
+own mapping of the framebuffer, which is made only after checking that the
+bootloader's description is one contiguous range of device memory and not RAM.
+
+The console keeps the text in a character grid and draws only the cells that
+changed; it never reads video memory, and every pixel row it writes is
+bounds-checked against the mapping. The font is drawn in the source
+(`font.rs`). Lines printed by user processes carry the process name in colour, so
+output of untrusted code is told apart from the kernel's own at a glance; their
+text reaches the log sanitised, so a process cannot colour or forge anything.
+
+### Input
+
+Input is polled, not interrupt driven: on every timer tick and whenever a process
+asks, the kernel looks at the serial port's receiver and at the PS/2 keyboard
+controller (`arch/x86_64/input.rs`), so no interrupt path was added for it. The
+scan code decoder (set 1, US layout) and the editor for the one line being typed
+are pure state machines in `kcore::input`, tested on the host with every possible
+byte. The kernel echoes the line, marked with `> ` so it cannot be mistaken for
+output, and hands it — at most 40 printable characters, in registers, no user
+pointer involved — to a process that calls `console_read` with `READ` on the
+console capability.
 
 ## Execution model
 
@@ -199,6 +229,23 @@ No thread waits forever, and no dead thread keeps its resources:
   report is sent: the holder of the capability decided.
 * Randomness is a capability too: `random` needs `READ` on the entropy
   capability, which the root task can pass on or withhold.
+
+### Creating processes
+
+`process_spawn` creates a process from a **boot image**: one of the programs the
+bootloader loaded, which the kernel copied into its own memory and verified
+against the digest compiled into it (it is that copy which runs). There is no way
+to start code from anywhere else. The authority is an image capability with
+`EXEC`; the root task gets one per image. The new process has an empty capability
+space and a fresh address space with its own random layout, and stays inactive
+until its creator has granted it capabilities and started it — exactly like the
+processes the kernel creates at boot.
+
+The root task's **shell** (`user/init/src/shell.rs`, enabled by `cmdline: shell`
+in the boot configuration) is built on these two system calls: it reads lines
+with `console_read` and starts, supervises and kills instances of the sandbox
+image, each with nothing but a badged send-only endpoint and a write-only
+console.
 
 ## Resource accounting
 

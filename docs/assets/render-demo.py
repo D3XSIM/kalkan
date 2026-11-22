@@ -129,7 +129,7 @@ def main(log_path, svg_path):
         "<title id=\"title\">Kalkan boots and runs its adversarial security suite</title>",
         "<desc id=\"desc\">A test kernel checks its hardware protections and boot "
         "modules, then untrusted processes attack it: every attack is blocked and "
-        "all 143 security tests pass.</desc>",
+        "all 154 security tests pass.</desc>",
         "<style>%s</style>" % "".join(css),
         '<rect x="0.5" y="0.5" width="%d" height="%d" rx="9" fill="#0d1117" stroke="#30363d"/>'
         % (width - 1, height - 1),

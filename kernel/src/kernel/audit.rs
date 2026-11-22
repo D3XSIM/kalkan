@@ -75,7 +75,7 @@ impl Kernel {
                 Object::VSpace(id) => self.vspaces.contains(id),
                 Object::Endpoint(id) => self.endpoints.contains(id),
                 // Thread capabilities are weak references by design.
-                Object::Thread(_) | Object::Console | Object::Entropy => true,
+                Object::Thread(_) | Object::Console | Object::Entropy | Object::Image(_) => true,
             };
             ensure(alive, || {
                 format!("capability to a destroyed object: {obj:?}")

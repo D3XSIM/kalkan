@@ -1,15 +1,22 @@
-//! Kernel log on the serial console.
+//! Kernel log: on the serial port and, if the machine has a framebuffer, on the
+//! screen.
 
 use core::fmt::{self, Write};
 
-use crate::arch::serial;
+use crate::arch::{fbcon, serial};
 use crate::sync::SpinLock;
 
-struct Serial;
+/// Sends bytes to every log device.
+fn emit(bytes: &[u8]) {
+    serial::write_bytes(bytes);
+    fbcon::write(bytes);
+}
 
-impl Write for Serial {
+struct Sink;
+
+impl Write for Sink {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        serial::write_bytes(s.as_bytes());
+        emit(s.as_bytes());
         Ok(())
     }
 }
@@ -39,12 +46,14 @@ impl fmt::Display for Addr {
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {
     let _guard = LOG.lock();
-    let _ = Serial.write_fmt(args);
+    let _ = Sink.write_fmt(args);
+    fbcon::flush();
 }
 
 /// Prints even if the log lock is held (panic path only).
 pub fn print_force(args: fmt::Arguments<'_>) {
-    let _ = Serial.write_fmt(args);
+    let _ = Sink.write_fmt(args);
+    fbcon::flush();
 }
 
 /// Writes bytes that originate from user space.
@@ -58,7 +67,13 @@ pub fn write_untrusted(prefix: &str, bytes: &[u8]) {
     let mut line_start = true;
     for &b in bytes {
         if line_start {
+            // On the screen the name of the process is coloured, so that lines
+            // from untrusted processes are told apart from the kernel's at a
+            // glance. (The escape codes come from the kernel, not the process.)
             serial::write_bytes(prefix.as_bytes());
+            fbcon::write(b"[36m");
+            fbcon::write(prefix.as_bytes());
+            fbcon::write(b"[0m");
             line_start = false;
         }
         let c = match b {
@@ -69,11 +84,12 @@ pub fn write_untrusted(prefix: &str, bytes: &[u8]) {
             b'\t' | 0x20..=0x7e => b,
             _ => b'?',
         };
-        serial::write_bytes(&[c]);
+        emit(&[c]);
     }
     if !line_start {
-        serial::write_bytes(b"\n");
+        emit(b"\n");
     }
+    fbcon::flush();
 }
 
 /// Prints to the kernel log.

@@ -129,6 +129,21 @@ fn ambient_authority(a: &mut Attacker, test_kernel: bool) {
         k::thread_kill(slot::CONSOLE),
         Error::WrongType,
     );
+    a.expect(
+        "read what is typed on the console with a write-only console",
+        k::console_read(slot::CONSOLE),
+        Error::PermissionDenied,
+    );
+    a.expect(
+        "start a process without an image capability",
+        k::process_spawn(abi::slot::IMAGE_SANDBOX, SCRATCH, SCRATCH + 1),
+        Error::EmptySlot,
+    );
+    a.expect(
+        "start a process through its console capability",
+        k::process_spawn(slot::CONSOLE, SCRATCH, SCRATCH + 1),
+        Error::PermissionDenied,
+    );
 }
 
 /// Privilege escalation through capability derivation.

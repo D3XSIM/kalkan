@@ -414,10 +414,10 @@ fn register_integrity() -> u64 {
     // (system call number, spin count, registers the call is allowed to change)
     let cases: [(u64, u64, &[usize]); 5] = [
         (abi::sys::YIELD, 0, &[0, 9]),
-        (0xdead_beef, 0, &[0, 9]),                 // unknown system call
-        (abi::sys::CAP_INFO, 0, &[0, 3, 4, 5, 9]), // returns rdi, rsi, rdx
-        (abi::sys::RANDOM, 0, &[0, 3, 9]),         // returns rdi
-        (PATTERN, 400_000_000, &[]),               // preempted many times, no syscall
+        (0xdead_beef, 0, &[0, 9]),                    // unknown system call
+        (abi::sys::CAP_INFO, 0, &[0, 3, 4, 5, 8, 9]), // returns rdi, rsi, rdx, r10
+        (abi::sys::RANDOM, 0, &[0, 3, 9]),            // returns rdi
+        (PATTERN, 400_000_000, &[]),                  // preempted many times, no syscall
     ];
     for (case, &(nr, spin, may_change)) in cases.iter().enumerate() {
         let rounds = if spin == 0 { 200 } else { 1 };

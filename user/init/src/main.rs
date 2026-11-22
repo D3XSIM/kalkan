@@ -15,6 +15,8 @@
 #![no_std]
 #![no_main]
 
+mod shell;
+
 use core::fmt::Display;
 
 use libkalkan::selftest::{self, Expect, Target, mode, pf, slot as sb, vector};
@@ -383,8 +385,8 @@ fn quota_tests(s: &mut Suite) {
         "untyped budget is enforced",
         last == Err(Error::OutOfMemory),
         format_args!(
-            "{created} frames created, then {:?}",
-            last.err().map(Error::name)
+            "{created} frames created, then {}",
+            last.err().map_or("success", Error::name)
         ),
     );
     for slot in QUOTA_FIRST..QUOTA_FIRST + created {
@@ -416,8 +418,8 @@ fn quota_tests(s: &mut Suite) {
         "page-table quota per address space",
         last == Err(Error::OutOfMemory) && mapped < 31,
         format_args!(
-            "{mapped} sparse mappings, then {:?}",
-            last.err().map(Error::name)
+            "{mapped} sparse mappings, then {}",
+            last.err().map_or("success", Error::name)
         ),
     );
     for slot in QUOTA_FIRST..QUOTA_FIRST + mapped {
@@ -534,6 +536,89 @@ fn kernel_interface_tests(s: &mut Suite, test_kernel: bool) {
         k::thread_kill(SCRATCH),
         Error::EmptySlot,
     );
+    // Console input is not ambient either.
+    s.expect_err(
+        "console input needs READ on the console",
+        k::console_read(CONSOLE_W),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "console input through a capability that is not a console",
+        k::console_read(slot::ENTROPY),
+        Error::WrongType,
+    );
+    s.check(
+        "console input never blocks",
+        k::console_read(slot::CONSOLE).is_ok(),
+        "returns at once, with or without a line",
+    );
+
+    // Processes can be created from the boot images the kernel verified.
+    let image = k::cap_info(slot::IMAGE_SANDBOX);
+    s.check(
+        "the root task holds the verified boot images",
+        image.is_ok_and(|i| i.obj_type == abi::obj::IMAGE && i.rights.contains(Rights::EXEC)),
+        "image capabilities with EXEC",
+    );
+    let _ = k::cap_mint(slot::IMAGE_SANDBOX, SCRATCH, Rights::GRANT, 0);
+    s.expect_err(
+        "creating a process needs EXEC on the image",
+        k::process_spawn(SCRATCH, PAGE_A, PAGE_B),
+        Error::PermissionDenied,
+    );
+    let _ = k::cap_delete(SCRATCH);
+    s.expect_err(
+        "creating a process from something that is not an image",
+        k::process_spawn(slot::SELF_VSPACE, PAGE_A, PAGE_B),
+        Error::WrongType,
+    );
+    s.expect_err(
+        "creating a process into an occupied slot",
+        k::process_spawn(slot::IMAGE_SANDBOX, PAGE_A, slot::CONSOLE),
+        Error::SlotOccupied,
+    );
+    s.expect_err(
+        "creating a process with one slot for two capabilities",
+        k::process_spawn(slot::IMAGE_SANDBOX, PAGE_A, PAGE_A),
+        Error::InvalidArgument,
+    );
+    s.expect_err(
+        "creating a process into the null slot",
+        k::process_spawn(slot::IMAGE_SANDBOX, slot::NULL, PAGE_B),
+        Error::BadSlot,
+    );
+    let created = k::process_spawn(slot::IMAGE_SANDBOX, PAGE_A, PAGE_B);
+    let state = |thread: u64| k::cap_info(thread).map(|i| i.detail);
+    let fresh = state(PAGE_A);
+    let killed = k::thread_kill(PAGE_A);
+    let dead = state(PAGE_A);
+    let _ = k::cap_delete(PAGE_A);
+    let _ = k::cap_delete(PAGE_B);
+    s.check(
+        "create a process from the sandbox image, then kill it",
+        created.is_ok()
+            && fresh == Ok(abi::thread_state::INACTIVE)
+            && killed.is_ok()
+            && dead == Ok(abi::thread_state::DEAD),
+        "not started, then dead",
+    );
+    if test_kernel {
+        // (The first process above let the kernel's tables reach their size.)
+        let before = k::kernel_stats(slot::CONSOLE).ok();
+        for _ in 0..3 {
+            let _ = k::process_spawn(slot::IMAGE_SANDBOX, PAGE_A, PAGE_B);
+            let _ = k::thread_kill(PAGE_A);
+            let _ = k::cap_delete(PAGE_A);
+            let _ = k::cap_delete(PAGE_B);
+        }
+        let after = k::kernel_stats(slot::CONSOLE).ok();
+        s.check(
+            "created and killed processes leave nothing behind",
+            no_growth(before, after),
+            format_args!("{}", StatsLine(after.unwrap_or_default())),
+        );
+    }
+
     if test_kernel {
         s.expect_err(
             "the kernel layout needs READ on the console",
@@ -1051,30 +1136,47 @@ fn run_probes(s: &mut Suite, layout: &KernelLayout) {
     );
 }
 
-/// Grants life-cycle probe `i` its client endpoint, its console and (with
-/// `server`) the receive right on the server endpoint, routes its report to the
-/// root task (or to the endpoint in slot `fault_ep`) and starts it.
+/// Grants the process with the capabilities in `thread` and `vspace` its client
+/// endpoint, its console and (with `server`) the receive right on the server
+/// endpoint, routes its report to the root task (or to the endpoint in slot
+/// `fault_ep`) and starts it. `index` selects its badges.
 ///
-/// The root task's capability to the probe's address space is dropped first: the
-/// kernel must reclaim the probe's memory the moment it dies.
-fn start_probe(i: u64, fault_ep: Option<u64>, server: bool) -> bool {
-    let thread = slot::PROBE_THREAD_FIRST + i;
-    let client = selftest::PROBE_CLIENT_BADGE + i;
+/// The root task's capability to the address space is dropped first: the kernel
+/// must reclaim the process's memory the moment it dies.
+fn start_process(
+    thread: u64,
+    vspace: u64,
+    index: u64,
+    fault_ep: Option<u64>,
+    server: bool,
+) -> bool {
+    let client = selftest::PROBE_CLIENT_BADGE + index;
     let mut ok = k::thread_grant(thread, ENDPOINT, sb::ENDPOINT, Rights::WRITE, client).is_ok()
         && k::thread_grant(thread, slot::CONSOLE, sb::CONSOLE, Rights::WRITE, 0).is_ok()
         && (!server || k::thread_grant(thread, SERVER, sb::SERVER_EP, Rights::READ, 0).is_ok());
     ok &= match fault_ep {
         Some(ep) => k::thread_set_fault_ep(thread, ep).is_ok(),
         None => {
-            let badge = selftest::PROBE_FAULT_BADGE + i;
+            let badge = selftest::PROBE_FAULT_BADGE + index;
             let r = k::cap_mint(ENDPOINT, PROBE_FAULT, Rights::WRITE, badge)
                 .and_then(|()| k::thread_set_fault_ep(thread, PROBE_FAULT));
             let _ = k::cap_delete(PROBE_FAULT);
             r.is_ok()
         }
     };
-    let _ = k::cap_delete(slot::PROBE_VSPACE_FIRST + i);
+    let _ = k::cap_delete(vspace);
     ok && k::thread_start(thread).is_ok()
+}
+
+/// [`start_process`] for life-cycle probe `i`.
+fn start_probe(i: u64, fault_ep: Option<u64>, server: bool) -> bool {
+    start_process(
+        slot::PROBE_THREAD_FIRST + i,
+        slot::PROBE_VSPACE_FIRST + i,
+        i,
+        fault_ep,
+        server,
+    )
 }
 
 /// Receives probe `i`'s first message and tells it its role.
@@ -1260,8 +1362,9 @@ fn lifecycle_tests(s: &mut Suite) {
     );
 }
 
+/// Entry point. `flags` come from the kernel (`abi::boot`).
 #[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn _start(flags: u64) -> ! {
     k::set_console(slot::CONSOLE);
     // Only a test kernel reveals its layout (and offers the other diagnostics).
     let layout = k::kernel_layout(slot::CONSOLE).ok();
@@ -1322,5 +1425,8 @@ pub extern "C" fn _start() -> ! {
         );
     }
     println!("==================================================================");
+    if flags & abi::boot::SHELL != 0 {
+        shell::run(layout);
+    }
     k::thread_exit(u64::from(s.failed))
 }

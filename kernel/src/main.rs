@@ -54,6 +54,8 @@ const MODULE_NAMES: [&str; 2] = ["init", "sandbox"];
 
 /// State carried from the bootloader stack to the kernel stack.
 struct BootState {
+    /// Flags for the root task (`abi::boot`).
+    flags: u64,
     map: MemoryMap,
     modules: boot::Modules,
     layout: Layout,
@@ -68,6 +70,8 @@ static BOOT: SpinLock<Option<BootState>> = SpinLock::new(None);
 /// Stage 1: runs on the bootloader's stack and page tables.
 pub(crate) extern "C" fn boot_main() -> ! {
     arch::serial::init();
+    // The screen, if there is one: so far through the bootloader's mapping.
+    let screen = boot::framebuffer().filter(arch::fbcon::init);
     kprintln!("{BANNER}");
     kprintln!("Kalkan v{} booting", env!("CARGO_PKG_VERSION"));
     let (loader, version) = boot::bootloader();
@@ -122,9 +126,22 @@ pub(crate) extern "C" fn boot_main() -> ! {
     // In x2APIC mode the local APIC is programmed through MSRs: its MMIO page is
     // then not mapped at all.
     let lapic_mmio = (!features.x2apic).then(arch::apic::physical_base);
-    let layout = mm::kspace::build(&map, lapic_mmio, &mut rng);
+    let layout = mm::kspace::build(
+        &map,
+        lapic_mmio,
+        screen.map(|mode| (mode.address, mode.bytes())),
+        &mut rng,
+    );
+    // The bootloader's mapping of the screen is about to disappear.
+    arch::fbcon::suspend();
 
+    let flags = if boot::has_option("shell") {
+        kcore::abi::boot::SHELL
+    } else {
+        0
+    };
     *BOOT.lock() = Some(BootState {
+        flags,
         map,
         modules,
         layout,
@@ -136,8 +153,13 @@ pub(crate) extern "C" fn boot_main() -> ! {
     mm::kspace::enter(stage2)
 }
 
-/// Verifies every boot module against the digest compiled into the kernel.
-fn verified_modules(modules: &boot::Modules) -> Vec<(&'static str, &'static [u8])> {
+/// Copies every boot module into kernel memory and verifies the copy against the
+/// digest compiled into the kernel.
+///
+/// The bootloader's memory, where the modules arrive, is zeroed and reused once
+/// the kernel is up; the kernel keeps the programs because it starts them again
+/// later (`process_spawn`). What is verified is the very copy that will run.
+fn verified_modules(modules: &boot::Modules) -> Vec<(&'static str, Vec<u8>)> {
     let digests = [
         option_env!("KALKAN_INIT_BLAKE2B"),
         option_env!("KALKAN_SANDBOX_BLAKE2B"),
@@ -152,7 +174,8 @@ fn verified_modules(modules: &boot::Modules) -> Vec<(&'static str, &'static [u8]
             panic!("no reference digest for '{name}' compiled in (build with `cargo xtask`)")
         });
         let expected = kcore::hex::decode::<64>(digest).expect("malformed reference digest");
-        let actual = kcore::blake2b::hash(data);
+        let data = data.to_vec();
+        let actual = kcore::blake2b::hash(&data);
         assert!(
             kcore::hex::ct_eq(&expected, &actual),
             "integrity check FAILED for boot module '{name}': refusing to run it"
@@ -177,6 +200,7 @@ fn verified_modules(modules: &boot::Modules) -> Vec<(&'static str, &'static [u8]
 /// Stage 2: runs on the kernel's own stack and page tables.
 extern "C" fn stage2() -> ! {
     let BootState {
+        flags,
         map,
         modules,
         layout,
@@ -190,6 +214,17 @@ extern "C" fn stage2() -> ! {
     // point at them only now (until here, the early stacks in the image are used).
     arch::gdt::set_interrupt_stacks(layout.ist_tops);
     arch::gdt::set_kernel_stack(layout.stack_top);
+    if layout.framebuffer_virt != 0 {
+        arch::cpu::enable_write_combining();
+        arch::fbcon::resume(layout.framebuffer_virt);
+    }
+    match arch::fbcon::geometry() {
+        Some((width, height, cols, rows)) if layout.framebuffer_virt != 0 => {
+            kprintln!("[console] framebuffer {width}x{height}: {cols}x{rows} characters")
+        }
+        Some(_) => kprintln!("[console] framebuffer rejected: it is not a plain device range"),
+        None => kprintln!("[console] no usable framebuffer: serial port only"),
+    }
     mm::heap::init(layout.heap_base, &mut rng);
     arch::syscall::init(layout.stack_top);
     arch::apic::init(features.x2apic, layout.lapic_virt);
@@ -214,7 +249,7 @@ extern "C" fn stage2() -> ! {
         direct_map: layout.direct_map + layout.kernel_phys,
         stack: layout.stack_top - 8,
     };
-    kernel::init(rng, &modules, landmarks);
+    kernel::init(rng, modules, landmarks, flags);
 
     let reclaimed = mm::frame::reclaim_bootloader_memory(&map);
     kprintln!(

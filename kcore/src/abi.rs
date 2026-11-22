@@ -63,7 +63,7 @@ pub mod sys {
     /// `thread_kill(thread)` — terminate another thread (or the caller itself) and
     /// release everything it owns. Requires `WRITE` on the thread capability.
     pub const THREAD_KILL: u64 = 18;
-    /// `kernel_stats(console) -> (free frames, heap bytes, capabilities, threads,
+    /// `kernel_stats(console) -> (available frames, heap bytes, capabilities, threads,
     /// frame objects, endpoints)` — aggregate kernel resource usage. Requires `READ`
     /// on a console capability. **Test kernels only** (`selftest` feature); other
     /// kernels return [`super::Error::NoSys`].
@@ -73,8 +73,36 @@ pub mod sys {
     /// kernel despite KASLR. Requires `READ` on a console capability. **Test kernels
     /// only**; other kernels return [`super::Error::NoSys`].
     pub const KERNEL_LAYOUT: u64 = 20;
+    /// `console_read(console) -> (length, 5 words of text)` — the next line typed on
+    /// the keyboard or the serial line, or length 0 if none is complete yet (never
+    /// blocks). Requires `READ` on a console capability: keystrokes are not
+    /// ambient either. The kernel echoes the line while it is typed.
+    pub const CONSOLE_READ: u64 = 21;
+    /// `process_spawn(image, thread_dst, vspace_dst)` — create a new, inactive
+    /// process from a boot image (which the kernel verified at boot) and put its
+    /// thread and address space capabilities into two free slots. Requires `EXEC`
+    /// on the image capability.
+    pub const PROCESS_SPAWN: u64 = 22;
     /// Number of system calls. Any number `>= COUNT` returns [`super::Error::NoSys`].
-    pub const COUNT: u64 = 21;
+    pub const COUNT: u64 = 23;
+}
+
+/// The fourth value of `cap_info` for a thread capability.
+pub mod thread_state {
+    /// Created but not started.
+    pub const INACTIVE: u64 = 0;
+    /// Running or ready to run.
+    pub const READY: u64 = 1;
+    /// Waiting in IPC.
+    pub const BLOCKED: u64 = 2;
+    /// Terminated.
+    pub const DEAD: u64 = 3;
+}
+
+/// Flags the kernel passes to the root task in its first argument register.
+pub mod boot {
+    /// The boot configuration asks for the interactive shell (`cmdline: shell`).
+    pub const SHELL: u64 = 1 << 0;
 }
 
 /// Error codes returned in `rax`. `0` means success.
@@ -168,6 +196,8 @@ pub mod obj {
     pub const CONSOLE: u64 = 6;
     /// The kernel's random number generator.
     pub const ENTROPY: u64 = 7;
+    /// A boot image: a program the kernel verified at boot and can start again.
+    pub const IMAGE: u64 = 8;
 }
 
 /// Kernel-charged cost (in bytes of the untyped budget) of each retypable object.
@@ -203,6 +233,10 @@ pub mod slot {
     pub const PROBE_THREAD_FIRST: u64 = 64;
     /// Address space capabilities of the probe processes (`PROBE_COUNT` slots).
     pub const PROBE_VSPACE_FIRST: u64 = 128;
+    /// The boot images, in the order of the boot modules (`EXEC | GRANT`).
+    pub const IMAGE_INIT: u64 = 240;
+    /// The image of the untrusted sandbox program.
+    pub const IMAGE_SANDBOX: u64 = 241;
 }
 
 /// Number of *probe* processes a test kernel (`selftest` feature) creates at boot

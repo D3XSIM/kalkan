@@ -13,7 +13,7 @@ Every capability argument is a **slot index** in the caller's capability space.
 | 1 | `cap_mint` | src, dst, rights, badge | rights ⊆ rights(src); badge only if src unbadged | — |
 | 2 | `cap_delete` | slot | — | — |
 | 3 | `cap_revoke` | slot | — | — |
-| 4 | `cap_info` | slot | — | type, rights, badge |
+| 4 | `cap_info` | slot | — | type, rights, badge, detail (the state of a thread: 0 not started, 1 running, 2 waiting, 3 dead; the bytes left in a memory budget; otherwise 0) |
 | 5 | `untyped_retype` | untyped, type (`FRAME`/`ENDPOINT`), dst | `WRITE` on untyped | — (the new capability is a child of the untyped capability: revoking it destroys the object) |
 | 6 | `vspace_map` | vspace, frame, vaddr, perms | `WRITE` on vspace; perms ⊆ rights(frame); never `W+X`, and never writable while the frame is executable elsewhere (or vice versa) | — |
 | 7 | `vspace_unmap` | frame | — | — |
@@ -28,8 +28,10 @@ Every capability argument is a **slot index** in the caller's capability space.
 | 16 | `ep_reply` | m0, m1, m2, m3 | one-shot reply right | — |
 | 17 | `random` | entropy | `READ` on an entropy cap | 64 bits from the kernel CSPRNG |
 | 18 | `thread_kill` | thread | `WRITE` on thread | — (does not return if the caller kills itself) |
-| 19 | `kernel_stats` | console | `READ` on a console cap; **test kernels only** | free frames, heap bytes, capabilities, threads, frame objects, endpoints (diagnostics for the leak tests) |
+| 19 | `kernel_stats` | console | `READ` on a console cap; **test kernels only** | available frames (free, or held by the kernel heap for reuse), heap bytes, capabilities, threads, frame objects, endpoints (diagnostics for the leak tests) |
 | 20 | `kernel_layout` | console | `READ` on a console cap; **test kernels only** | addresses of kernel code, kernel data, the kernel image in the direct map, the kernel stack and a kernel heap object (so the attacks of the test suite hit live kernel memory despite KASLR) |
+| 21 | `console_read` | console | `READ` on a console cap | length and up to 40 characters (in five registers) of the next line typed on the keyboard or the serial line; length 0 if no line is complete. Never blocks |
+| 22 | `process_spawn` | image, thread_dst, vspace_dst | `EXEC` on a boot image cap; both slots free | — (the thread and address space capabilities of a new, not yet started process appear in the two slots) |
 
 *Test kernels* are built with the `selftest` feature (`cargo xtask run`/`test`).
 Every other kernel answers `kernel_stats` and `kernel_layout` with `ENOSYS`,
@@ -37,6 +39,24 @@ creates no probe processes, and prints no addresses in its log.
 
 `cap = u64::MAX` (`NO_CAP`) means "no capability". Slot 0 is the null slot: it is
 always empty and is rejected as a destination (`EBADSLOT`).
+
+## Console input and new processes
+
+* **Input is a capability.** The kernel collects what is typed (PS/2 keyboard,
+  US layout, or the serial line) into one line of at most 40 printable
+  characters and echoes it, marked with `> `. `console_read` hands a complete
+  line to a holder of `READ` on the console; until then further input is
+  dropped. Nothing is delivered by interrupt: the devices are polled on the timer
+  tick.
+* **Processes come from verified images only.** `process_spawn` starts another
+  instance of a boot image, i.e. of a program whose digest the kernel checked at
+  boot; there is no way to run code from anywhere else. The new process has an
+  empty capability space, a fresh randomised address space, and does nothing
+  until its creator grants it capabilities and starts it. Its memory is not
+  charged to a budget; the number of processes is bounded by the kernel's
+  tables (64), so an image capability belongs in trusted hands.
+* The root task receives its boot flags in its first argument register: bit 0 is
+  set if the boot configuration says `cmdline: shell`.
 
 ## Thread life cycle
 
@@ -94,5 +114,6 @@ right yields `EPERM`.
 | 5 | sandbox thread (not started) | `rwxg` |
 | 6 | sandbox VSpace | `rwxg` |
 | 7 | entropy (the kernel CSPRNG) | `r--g` |
+| 240, 241 | boot images `init` and `sandbox` | `--xg` |
 | 64… | probe threads (test kernels only, `PROBE_COUNT` of them) | `rwxg` |
 | 128… | probe VSpaces (test kernels only) | `rwxg` |

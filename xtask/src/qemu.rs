@@ -21,6 +21,8 @@ pub const EXIT_FAILURE: i32 = 35;
 pub struct Machine<'a> {
     pub memory: &'a str,
     pub cpu: &'a str,
+    /// Whether the machine has a graphics adapter (and so a framebuffer).
+    pub graphics: bool,
 }
 
 impl Default for Machine<'_> {
@@ -28,6 +30,7 @@ impl Default for Machine<'_> {
         Self {
             memory: "256M",
             cpu: "max",
+            graphics: true,
         }
     }
 }
@@ -113,8 +116,10 @@ fn find_ovmf(qemu: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
     Err("UEFI firmware (OVMF) not found; set KALKAN_OVMF to an OVMF_CODE file".into())
 }
 
-/// Builds the QEMU command line for booting `esp` (a directory under `target/`).
-fn command(esp: &Path, machine: &Machine<'_>) -> Result<Command> {
+/// Builds the QEMU command line for booting `esp` (a directory with the boot
+/// partition's files, or a disk image, under `target/`).
+/// With `window`, QEMU shows the machine's screen in a window.
+fn command(esp: &Path, machine: &Machine<'_>, window: bool) -> Result<Command> {
     let qemu = find_qemu()?;
     let (code, vars) = find_ovmf(&qemu)?;
     let target = target_dir();
@@ -123,6 +128,9 @@ fn command(esp: &Path, machine: &Machine<'_>) -> Result<Command> {
         .map_err(|_| "ESP outside target dir")?;
 
     let mut cmd = Command::new(&qemu);
+    if !machine.graphics {
+        cmd.args(["-vga", "none"]);
+    }
     cmd.current_dir(&target)
         .args([
             "-machine",
@@ -134,15 +142,7 @@ fn command(esp: &Path, machine: &Machine<'_>) -> Result<Command> {
             "-smp",
             "1",
         ])
-        .args([
-            "-no-reboot",
-            "-serial",
-            "stdio",
-            "-display",
-            "none",
-            "-monitor",
-            "none",
-        ])
+        .args(["-no-reboot", "-serial", "stdio", "-monitor", "none"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .arg("-drive")
         .arg(format!(
@@ -154,17 +154,25 @@ fn command(esp: &Path, machine: &Machine<'_>) -> Result<Command> {
         fs::copy(&vars, &local).map_err(|e| format!("copying OVMF vars: {e}"))?;
         cmd.args(["-drive", "if=pflash,format=raw,file=ovmf-vars.fd"]);
     }
+    if !window {
+        cmd.args(["-display", "none"]);
+    }
     // A relative path avoids drive-letter colons, which the vvfat syntax cannot take.
     let esp_arg = esp_rel.to_string_lossy().replace('\\', "/");
-    cmd.arg("-drive")
-        .arg(format!("format=raw,file=fat:rw:{esp_arg}"));
+    // A directory is served as a FAT volume by QEMU; a file is a disk image.
+    cmd.arg("-drive").arg(if esp.is_file() {
+        format!("format=raw,file={esp_arg}")
+    } else {
+        format!("format=raw,file=fat:rw:{esp_arg}")
+    });
     Ok(cmd)
 }
 
-/// Boots interactively with the serial console on stdout.
-pub fn run_interactive(esp: &Path) -> Result<()> {
+/// Boots interactively with the serial console on stdout and, with `window`,
+/// the kernel's screen console in a QEMU window.
+pub fn run_interactive(esp: &Path, window: bool) -> Result<()> {
     step("booting in QEMU");
-    let st = command(esp, &Machine::default())?
+    let st = command(esp, &Machine::default(), window)?
         .status()
         .map_err(|e| format!("starting QEMU: {e}"))?;
     match st.code() {
@@ -236,12 +244,45 @@ pub fn boot(
     echo: bool,
     stop_on: Option<&str>,
 ) -> Result<Boot> {
-    let mut child = command(esp, machine)?
+    boot_with_input(esp, machine, log_name, timeout, echo, stop_on, &[])
+}
+
+/// Like [`boot`], and types on the guest's serial line: each step of `script` is
+/// `(text to wait for in the output, text to send once it has appeared)`.
+/// Returns the boot and the number of steps that were carried out.
+pub fn boot_scripted(
+    esp: &Path,
+    machine: &Machine<'_>,
+    log_name: &str,
+    timeout: Duration,
+    script: &[(&str, &str)],
+) -> Result<(Boot, usize)> {
+    let boot = boot_with_input(esp, machine, log_name, timeout, false, None, script)?;
+    let done = script.iter().take_while(|(wait, _)| boot.has(wait)).count();
+    Ok((boot, done))
+}
+
+fn boot_with_input(
+    esp: &Path,
+    machine: &Machine<'_>,
+    log_name: &str,
+    timeout: Duration,
+    echo: bool,
+    stop_on: Option<&str>,
+    script: &[(&str, &str)],
+) -> Result<Boot> {
+    let mut child = command(esp, machine, false)?
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .stdin(Stdio::null())
+        .stdin(if script.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .spawn()
         .map_err(|e| format!("starting QEMU: {e}"))?;
+    let mut stdin = child.stdin.take();
+    let mut step = 0;
     let stdout = child.stdout.take().ok_or("no QEMU stdout")?;
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
@@ -276,6 +317,13 @@ pub fn boot(
                 }
                 let clean = strip_escapes(&line);
                 stopped = stop_on.is_some_and(|needle| clean.contains(needle));
+                if let (Some((wait, send)), Some(stdin)) = (script.get(step), stdin.as_mut())
+                    && clean.contains(wait)
+                {
+                    let _ = stdin.write_all(send.as_bytes());
+                    let _ = stdin.flush();
+                    step += 1;
+                }
                 boot.raw.push(line);
                 boot.log.push(clean);
                 if stopped {

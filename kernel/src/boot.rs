@@ -8,6 +8,7 @@ use core::arch::naked_asm;
 use core::cell::UnsafeCell;
 use core::ptr;
 
+use crate::arch::fbcon;
 use crate::mm::{MemoryMap, Region, RegionKind};
 
 const COMMON_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
@@ -104,6 +105,32 @@ pub struct BootloaderInfoResponse {
     version: *const u8,
 }
 
+#[repr(C)]
+struct Framebuffer {
+    address: *mut u8,
+    width: u64,
+    height: u64,
+    pitch: u64,
+    bpp: u16,
+    memory_model: u8,
+    red_mask_size: u8,
+    red_mask_shift: u8,
+    green_mask_size: u8,
+    green_mask_shift: u8,
+    blue_mask_size: u8,
+    blue_mask_shift: u8,
+    unused: [u8; 7],
+    edid_size: u64,
+    edid: *const u8,
+}
+
+#[repr(C)]
+pub struct FramebufferResponse {
+    revision: u64,
+    framebuffer_count: u64,
+    framebuffers: *const *const Framebuffer,
+}
+
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
 static REQUESTS_START: [u64; 4] = [
@@ -144,6 +171,22 @@ static MODULES: Request<ModuleResponse> =
 #[unsafe(link_section = ".limine_requests")]
 static BOOTLOADER_INFO: Request<BootloaderInfoResponse> =
     Request::new(id(0xf550_38d8_e2a1_202f, 0x2794_26fc_f5f5_9740));
+
+#[repr(C)]
+pub struct CommandLineResponse {
+    revision: u64,
+    cmdline: *const u8,
+}
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static COMMAND_LINE: Request<CommandLineResponse> =
+    Request::new(id(0x4b16_1536_e598_651e, 0xb390_ad4a_2f1f_303a));
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static FRAMEBUFFER: Request<FramebufferResponse> =
+    Request::new(id(0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b));
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -201,6 +244,40 @@ pub fn bootloader() -> (&'static str, &'static str) {
     BOOTLOADER_INFO
         .response()
         .map_or(("unknown", ""), |r| (cstr(r.name), cstr(r.version)))
+}
+
+/// `true` if the kernel command line of the boot configuration contains the word
+/// `option`. Must be called while the bootloader's memory is still mapped.
+#[must_use]
+pub fn has_option(option: &str) -> bool {
+    COMMAND_LINE.response().is_some_and(|r| {
+        cstr(r.cmdline)
+            .split_ascii_whitespace()
+            .any(|w| w == option)
+    })
+}
+
+/// The first framebuffer, if the machine has one with 32-bit RGB pixels. Its
+/// address is only valid in the bootloader's address space.
+#[must_use]
+pub fn framebuffer() -> Option<fbcon::Mode> {
+    const MEMORY_MODEL_RGB: u8 = 1;
+    let resp = FRAMEBUFFER.response()?;
+    if resp.framebuffer_count == 0 || resp.framebuffers.is_null() {
+        return None;
+    }
+    // SAFETY: `framebuffers` is an array of `framebuffer_count` (at least one)
+    // pointers to framebuffer descriptions in bootloader memory.
+    let fb = unsafe { (*resp.framebuffers).as_ref() }?;
+    (fb.bpp == 32 && fb.memory_model == MEMORY_MODEL_RGB).then_some(fbcon::Mode {
+        address: fb.address as u64,
+        width: fb.width,
+        height: fb.height,
+        pitch: fb.pitch,
+        red: (fb.red_mask_size, fb.red_mask_shift),
+        green: (fb.green_mask_size, fb.green_mask_shift),
+        blue: (fb.blue_mask_size, fb.blue_mask_shift),
+    })
 }
 
 /// Copies the memory map into kernel memory.
@@ -279,12 +356,17 @@ impl Modules {
     }
 
     /// The contents of the module with the given index in the expected names.
+    ///
+    /// The bytes are in *bootloader memory*: they are only valid until
+    /// `mm::frame::reclaim_bootloader_memory` zeroes and frees it, so the caller
+    /// must copy what it wants to keep (the boot code does, before verifying).
     #[must_use]
-    pub fn data(&self, index: usize) -> Option<&'static [u8]> {
+    pub fn data(&self, index: usize) -> Option<&[u8]> {
         let (phys, len) = (*self.known.get(index)?)?;
-        // SAFETY: the module occupies `len` bytes at `phys` in memory of type
-        // EXECUTABLE_AND_MODULES, which the kernel never reclaims or writes to and
-        // which is covered by whichever direct map is currently active.
+        // SAFETY: the module occupies `len` bytes at `phys`, in memory that the
+        // direct map covers and that nothing writes to before the kernel
+        // reclaims bootloader memory, which happens after the last use of
+        // `self` (see above).
         Some(unsafe {
             core::slice::from_raw_parts(crate::mm::phys_to_virt(phys) as *const u8, len)
         })

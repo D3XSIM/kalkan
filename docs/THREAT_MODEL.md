@@ -84,10 +84,24 @@ vulnerabilities, but contributions are very welcome.
   not implement IBRS/STIBP (`spec-ctrl`): that code path has never executed.
   Mitigations for hardware side channels (IBRS, STIBP, IBPB, VERW) are enabled
   when the CPU offers them, but their effect is not measured. Both local APIC
-  modes (x2APIC and xAPIC) are exercised.
-* **No process creation from user space.** All processes are created by the
-  kernel at boot from verified modules; there is no `spawn` system call yet. A
-  supervisor can stop processes (`thread_kill`) but not start new ones.
+  modes (x2APIC and xAPIC) are exercised. The screen console is tested under
+  QEMU only; its write-combining mapping (PAT) has never run on a real CPU.
+* **The screen console draws in the kernel.** Printing a line costs time in the
+  non-preemptible kernel (bounded by one redraw of the screen per system call),
+  so a process holding a console capability can slow the system down — together
+  with the missing rate limit below, a reason to hand that capability out
+  sparingly.
+* **Processes can only be created from boot images, and their memory is not
+  budgeted.** `process_spawn` starts another instance of a program the kernel
+  verified at boot; arbitrary programs cannot be loaded. The memory of such a
+  process is not charged to an untyped budget: it is bounded by the kernel's
+  tables (64 processes) and the frame reserve, and a process that was created
+  but never started stays until it is killed. An image capability therefore
+  belongs in trusted hands; the root task never passes it on.
+* **Input is basic.** One 40-character line at a time, US keyboard layout, PS/2
+  only: a USB keyboard works only where the firmware emulates a PS/2 keyboard.
+  The shell polls for input instead of sleeping, because the kernel has no idle
+  state yet, so it keeps one CPU busy.
 * **Test kernels are for testing only.** A kernel built with the `selftest`
   feature reveals its layout (`kernel_layout`, addresses in the log) and creates
   probe processes. `cargo xtask build` never enables it; CI checks that a normal

@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+* **Screen console.** The kernel log is mirrored on the machine's framebuffer,
+  so Kalkan can be watched — and its refusals to boot read — on machines without
+  a serial port. The framebuffer is mapped supervisor-only, never executable and
+  write-combining at a random address, after checking that it is device memory
+  and not RAM; the font is drawn in the source. `cargo xtask run --window` shows
+  it in a QEMU window.
+* A boot scenario on a machine without a graphics adapter.
+* **Console input**: the kernel polls the PS/2 keyboard and the serial line,
+  echoes the line being typed, and hands it to a holder of `READ` on the console
+  (`console_read`). Keystrokes need a capability like everything else.
+* **`process_spawn`**: create a process from one of the boot images the kernel
+  verified. The root task holds an image capability for each.
+* **An interactive shell** in the root task (`cmdline: shell`; on by default in
+  `cargo xtask run`, the demo package and the USB image): `ps`, `attacks`,
+  `attack <n>`, `spin`, `kill <job>`, `caps`, `mem`, `exit`.
+* **`cargo xtask image`**: a disk image for USB sticks, to boot Kalkan on a real
+  machine — FAT32 on a GUID partition table, both written without third-party
+  code and boot-tested in QEMU.
+* `cap_info` returns a fourth value: the state of a thread, or what is left of a
+  memory budget.
+
+### Fixed
+
+* The kernel kept pointers to the boot modules in bootloader memory, which it
+  zeroes and frees at the end of boot. Nothing used them afterwards, so it was
+  harmless, but the code claimed that memory was never reclaimed. The kernel now
+  copies each module into its own memory and verifies that copy.
+
+* `cargo xtask run` reported a false leak ("hitting the page-table quota leaks
+  nothing") in v0.2.0: the kernel it boots has no audit after every trap, its
+  heap grew by one page during the test, and the exact frame comparison counted
+  that as a leak. Frames the heap holds for reuse now count as available, and
+  `cargo xtask test` also runs the suite on that kernel, which it never did.
+
 ## v0.2.0 — 2026-11-19
 
 ### Security fixes

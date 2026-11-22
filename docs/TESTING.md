@@ -15,7 +15,7 @@ cargo xtask test                                      # every scenario (~2.5 min
 ## 1. The policy core on the host (`kcore`)
 
 `kcore` contains every access-control decision and is pure, `unsafe`-free Rust, so
-it is tested like an ordinary library — 54 tests plus 2 stress tests.
+it is tested like an ordinary library — 60 tests plus 2 stress tests.
 
 | Technique | What it covers |
 |---|---|
@@ -23,6 +23,7 @@ it is tested like an ordinary library — 54 tests plus 2 stress tests.
 | **Differential model test** | The capability database is driven with random operations (`insert_root`, `insert_child`, `mint`, `delete`, `revoke`) next to a deliberately naive, independently written reference model. After *every* step the result code and the complete contents of every slot must agree. 96 000 steps per run, 1.9 million in the stress test. The arena and the frame bitmap have model tests of the same kind. |
 | **Independent test vectors** | BLAKE2b is checked against RFC 7693 and against digests produced by Python's `hashlib` for lengths around every block boundary; ChaCha20 against RFC 8439 and against keystream produced by OpenSSL, including a counter near its maximum. |
 | **Generators and mutation** | Random *valid* ELF images must be accepted; each single violation (W+X segment, wrapping address range, entry outside the image, ...) must be rejected with the right error; truncations and millions of random mutations must never panic, and anything accepted must satisfy W^X. |
+| **Hostile input** | The keyboard decoder and the line editor are fed every byte value in every state: nothing but printable ASCII ever reaches a line, and a line never exceeds its bound. |
 | **Coverage-guided fuzzing** | `fuzz/` holds libFuzzer targets for the ELF validator and the capability database (run in CI). |
 
 ## 2. Static checks (`cargo xtask check`)
@@ -73,7 +74,7 @@ regular build runs the audit once at shutdown.
 A test kernel (feature `selftest`, see
 [ARCHITECTURE.md](ARCHITECTURE.md#test-kernels)) boots a root task (`user/init`)
 and 61 instances of an untrusted program (`user/sandbox`). The suite currently
-makes 143 checks:
+makes 154 checks:
 
 * **Root task tests** — misuse of every system call from a *privileged* position:
   rights escalation, forged slots, W+X, aliasing, kernel pointers, buffers that
@@ -82,7 +83,7 @@ makes 143 checks:
   the kernel's own resource counters before and after hundreds of object life
   cycles (free frames must match *exactly*: a frame freed twice or while still
   in use would show).
-* **The main sandbox** — 67 escape attempts with exactly four capabilities:
+* **The main sandbox** — 70 escape attempts with exactly four capabilities:
   ambient authority, escalation by derivation, badge forgery, capability
   smuggling over IPC, flooding its capability space, deep derivation chains,
   memory exhaustion through page tables, hostile pointers, terminal escape
@@ -122,7 +123,10 @@ as `[SKIP]`).
 
 | Scenario | Requirement |
 |---|---|
-| Test kernel with 128 MiB, 256 MiB and 5 GiB of RAM, with the local APIC in x2APIC (MSR) and in xAPIC (MMIO) mode | All 143 checks pass; the kernel audit holds; no panic; no debug trap reaches kernel mode; nothing a user process printed contains an escape sequence. |
+| Test kernel with 128 MiB, 256 MiB and 5 GiB of RAM, with the local APIC in x2APIC (MSR) and in xAPIC (MMIO) mode, with and without a graphics adapter (screen console) | All 154 checks pass; the kernel audit holds; no panic; no debug trap reaches kernel mode; nothing a user process printed contains an escape sequence. |
+| Test kernel without the audit after every trap (what `cargo xtask run` boots) | All 154 checks pass: the audit's own allocations must not be what makes the leak checks hold. |
+| Interactive shell: commands typed over the serial line after the suite | The kernel echoes each line; the shell starts processes from the sandbox image, one attacks kernel memory and is killed by the page fault, another is listed and killed; `exit` shuts down cleanly. |
+| Boot from the disk image for USB sticks (FAT32 on a GUID partition table, written by `xtask`) | The firmware's and the bootloader's own file system drivers read it; the suite passes. |
 | Normal kernel (no `selftest` feature) | No probe processes; `kernel_stats` and `kernel_layout` answer `ENOSYS`; no address anywhere in the kernel's log; every test that does not need the test facilities passes. |
 | Randomisation | Kernel image, direct map, kernel stack/heap/MMIO slots, and the load addresses of `init` and `sandbox` differ between two boots of machines whose layout ranges are identical. |
 | CPUs without SMEP, without SMAP, without NX | The kernel refuses to boot (fail-closed) and names the missing protection. |

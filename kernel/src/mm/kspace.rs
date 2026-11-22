@@ -12,7 +12,8 @@
 //! | kernel stack      | `RW-`       | guard pages below and above                 |
 //! | IST stacks        | `RW-`       | guard pages between them                    |
 //! | heap              | `RW-`       | grows page by page                          |
-//! | local APIC        | `RW-` UC    |                                             |
+//! | local APIC        | `RW-` UC    | xAPIC mode only                             |
+//! | framebuffer       | `RW-` WC    | if the machine has one; never RAM           |
 //!
 //! Stack, heap and MMIO regions are placed in randomly chosen top-level slots at
 //! random offsets on every boot, on top of the bootloader's KASLR for the image.
@@ -40,6 +41,8 @@ static KERNEL_STACK_TOP: AtomicU64 = AtomicU64::new(0);
 static DIRECT_MAP: AtomicU64 = AtomicU64::new(0);
 /// The function [`enter`] continues with on the new stack.
 static CONTINUATION: AtomicU64 = AtomicU64::new(0);
+/// See [`heap_frames`].
+static HEAP_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Physical address of the kernel's PML4.
 #[must_use]
@@ -61,6 +64,8 @@ pub struct Layout {
     pub ist_tops: [u64; arch::gdt::IST_COUNT],
     pub heap_base: u64,
     pub lapic_virt: u64,
+    /// The kernel's mapping of the framebuffer (0 if there is none).
+    pub framebuffer_virt: u64,
     /// Base of the kernel's direct map of physical memory.
     pub direct_map: u64,
     pub slots: [usize; 3],
@@ -124,8 +129,14 @@ fn map_fresh(pml4: u64, base: u64, pages: u64) {
 /// Builds the kernel page tables. Does **not** activate them.
 ///
 /// `lapic_phys` is the local APIC's register page; it is mapped only when the
-/// APIC will be used in xAPIC (MMIO) mode.
-pub fn build(map: &MemoryMap, lapic_phys: Option<u64>, rng: &mut ChaChaRng) -> Layout {
+/// APIC will be used in xAPIC (MMIO) mode. `framebuffer` is the address (in the
+/// bootloader's address space) and size in bytes of the console's framebuffer.
+pub fn build(
+    map: &MemoryMap,
+    lapic_phys: Option<u64>,
+    framebuffer: Option<(u64, u64)>,
+    rng: &mut ChaChaRng,
+) -> Layout {
     let boot_pml4 = arch::read_cr3();
     let pml4 = frame::alloc().expect("out of memory for kernel PML4");
     let mut layout = Layout {
@@ -264,6 +275,41 @@ pub fn build(map: &MemoryMap, lapic_phys: Option<u64>, rng: &mut ChaChaRng) -> L
         .expect("map local APIC");
     }
 
+    // 7. The framebuffer of the console: write-combining, never executable.
+    //    The bootloader is trusted, but its description is still checked: the
+    //    pixels must be one contiguous physical range that is not RAM, so that a
+    //    wrong description cannot make the console draw over kernel memory.
+    if let Some((boot_virt, bytes)) = framebuffer {
+        let pages = bytes.div_ceil(PAGE_SIZE);
+        let first = paging::translate(boot_pml4, boot_virt).map(|t| t.phys);
+        let last =
+            paging::translate(boot_pml4, boot_virt + (pages - 1) * PAGE_SIZE).map(|t| t.phys);
+        let contiguous = first
+            .zip(last)
+            .is_some_and(|(a, b)| a.is_multiple_of(PAGE_SIZE) && b == a + (pages - 1) * PAGE_SIZE);
+        if let Some(phys) = first.filter(|_| contiguous) {
+            let end = phys + pages * PAGE_SIZE;
+            let is_ram = map
+                .iter()
+                .any(|r| r.kind.direct_mapped() && r.base < end && phys < r.base + r.len);
+            if !is_ram {
+                // Past the 4 GiB the local APIC page is placed in.
+                let virt = slot_base(slots[2]) + (8 << 30) + rng.below(1 << 15) * SIZE_2M;
+                for i in 0..pages {
+                    map_kernel(
+                        pml4,
+                        virt + i * PAGE_SIZE,
+                        phys + i * PAGE_SIZE,
+                        WRITABLE | NO_EXECUTE | WRITE_THROUGH,
+                        PageSize::Size4K,
+                    )
+                    .expect("map framebuffer");
+                }
+                layout.framebuffer_virt = virt;
+            }
+        }
+    }
+
     KERNEL_PML4.store(pml4, Ordering::Relaxed);
     DIRECT_MAP.store(layout.direct_map, Ordering::Relaxed);
     KERNEL_STACK_TOP.store(layout.stack_top, Ordering::Relaxed);
@@ -272,20 +318,22 @@ pub fn build(map: &MemoryMap, lapic_phys: Option<u64>, rng: &mut ChaChaRng) -> L
 
 /// Maps one fresh page into the heap region.
 pub fn map_heap_page(vaddr: u64) -> Option<()> {
+    let (before, _) = frame::stats();
     let phys = frame::alloc()?;
-    match map_kernel(
+    let mapped = map_kernel(
         kernel_pml4(),
         vaddr,
         phys,
         WRITABLE | NO_EXECUTE,
         PageSize::Size4K,
-    ) {
-        Ok(()) => Some(()),
-        Err(_) => {
-            frame::free(phys);
-            None
-        }
+    );
+    if mapped.is_err() {
+        frame::free(phys);
     }
+    // Everything the mapping consumed: the page itself and any page tables.
+    let (after, _) = frame::stats();
+    HEAP_FRAMES.fetch_add(before.saturating_sub(after) as u64, Ordering::Relaxed);
+    mapped.ok()
 }
 
 /// Unmaps and frees a heap page.
@@ -293,7 +341,16 @@ pub fn unmap_heap_page(vaddr: u64) {
     if let Some(phys) = paging::unmap(kernel_pml4(), vaddr) {
         arch::invlpg(vaddr);
         frame::free(phys);
+        HEAP_FRAMES.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Frames the kernel heap currently holds (its pages and their page tables). The
+/// heap keeps the pages of its size classes for reuse, so this follows the peak
+/// of the kernel's memory use, not the current use.
+#[must_use]
+pub fn heap_frames() -> u64 {
+    HEAP_FRAMES.load(Ordering::Relaxed)
 }
 
 /// First code that runs on the kernel's own page tables and stack.

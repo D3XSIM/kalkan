@@ -2,12 +2,17 @@
 //!
 //! ```text
 //! cargo xtask build [--debug]   build everything and assemble the boot partition
-//! cargo xtask run   [--debug]   build a test kernel and boot it in QEMU (serial
-//!                               console on stdout)
+//! cargo xtask run   [--debug] [--window]
+//!                               build a test kernel and boot it in QEMU (serial
+//!                               console on stdout; --window also shows the screen);
+//!                               after the tests the shell waits for commands
+//!                               ("exit" shuts down)
 //! cargo xtask check             static checks of the project's security claims
 //! cargo xtask test  [--quick]   static checks + every QEMU scenario (what CI runs)
 //! cargo xtask dist              a demo package that runs without Rust (test kernel
 //!                               plus run scripts), in target/dist/
+//! cargo xtask image             a disk image for a USB stick, to boot Kalkan on a
+//!                               real machine, in target/dist/
 //! ```
 //!
 //! `build` produces a normal kernel. `run` and `test` build a *test kernel*
@@ -27,6 +32,7 @@
 
 mod checks;
 mod dist;
+mod image;
 mod qemu;
 mod scenarios;
 
@@ -51,10 +57,9 @@ fn main() -> ExitCode {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let release = !flag("--debug");
     let result = match args.first().map(String::as_str) {
-        Some("build") => build(release, "", "esp").map(|_| ()),
-        Some("run") => {
-            build(release, "qemu-exit,selftest", "esp").and_then(|esp| qemu::run_interactive(&esp))
-        }
+        Some("build") => build(release, "", "esp", false).map(|_| ()),
+        Some("run") => build(release, "qemu-exit,selftest", "esp", true)
+            .and_then(|esp| qemu::run_interactive(&esp, flag("--window"))),
         Some("check") => checks::run(),
         Some("test") => checks::run().and_then(|()| {
             let quick = flag("--quick");
@@ -63,16 +68,40 @@ fn main() -> ExitCode {
             let production = if quick {
                 None
             } else {
-                Some(build(true, "qemu-exit", "esp-production")?)
+                Some(build(true, "qemu-exit", "esp-production", false)?)
             };
-            let esp = build(true, "qemu-exit,audit,selftest", "esp")?;
-            scenarios::run(&esp, production.as_deref(), quick)
+            // What `cargo xtask run` boots: a test kernel without the audit after
+            // every trap.
+            let plain = if quick {
+                None
+            } else {
+                Some(build(true, "qemu-exit,selftest", "esp-run", false)?)
+            };
+            let esp = build(true, "qemu-exit,audit,selftest", "esp", false)?;
+            scenarios::run(&esp, production.as_deref(), plain.as_deref(), quick)
         }),
-        Some("dist") => build(true, "qemu-exit,audit,selftest", "esp-demo")
+        Some("dist") => build(true, "qemu-exit,audit,selftest", "esp-demo", true)
             .and_then(|esp| dist::package(&esp))
             .map(|_| ()),
+        Some("image") => build(true, "audit,selftest", "esp-hardware", true).and_then(|esp| {
+            step("writing the disk image");
+            let disk = image::build(&esp)?;
+            let out = target_dir()
+                .join("dist")
+                .join(format!("kalkan-v{}-usb.img", env!("CARGO_PKG_VERSION")));
+            write(&out, &disk)?;
+            println!(
+                "    {} ({} MiB, blake2b {}...)",
+                out.display(),
+                disk.len() >> 20,
+                &digest_hex(&disk)[..16]
+            );
+            Ok(())
+        }),
         _ => {
-            eprintln!("usage: cargo xtask <build|run|check|test|dist> [--debug] [--quick]");
+            eprintln!(
+                "usage: cargo xtask <build|run|check|test|dist|image> [--debug] [--quick] [--window]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -134,8 +163,9 @@ fn write(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// Builds the user programs and the kernel (with `features`) and assembles the
-/// EFI system partition in `target/<esp_name>`.
-fn build(release: bool, features: &str, esp_name: &str) -> Result<PathBuf> {
+/// EFI system partition in `target/<esp_name>`. With `shell`, the boot
+/// configuration asks the root task for its interactive shell after the tests.
+fn build(release: bool, features: &str, esp_name: &str, shell: bool) -> Result<PathBuf> {
     step("building user programs (release)");
     let mut cmd = cargo();
     cmd.args([
@@ -213,6 +243,9 @@ fn build(release: bool, features: &str, esp_name: &str) -> Result<PathBuf> {
          /Kalkan\n    protocol: limine\n    kaslr: yes\n",
     );
     conf.push_str(&format!("    path: boot():/boot/kalkan#{kernel_digest}\n"));
+    if shell {
+        conf.push_str("    cmdline: shell\n");
+    }
     for (name, data, digest) in &modules {
         write(&esp.join("boot").join(name), data)?;
         conf.push_str(&format!("    module_path: boot():/boot/{name}#{digest}\n"));

@@ -151,6 +151,24 @@ pub fn verify(
         false,
         &regions,
     );
+    // The console's framebuffer is device memory that the kernel writes to: it
+    // must be out of reach of user space and never executable.
+    if layout.framebuffer_virt == 0 {
+        line(
+            "Framebuffer console mapping",
+            false,
+            false,
+            "no framebuffer",
+        );
+    } else {
+        let fb = paging::translate(pml4, layout.framebuffer_virt);
+        check(
+            "Framebuffer console mapping",
+            fb.is_some_and(|t| !t.user && !t.executable),
+            true,
+            "supervisor-only, NX, not RAM",
+        );
+    }
     let entropy = alloc::format!(
         "rdseed x{}, rdrand x{}, {} jitter samples",
         seed.rdseed,

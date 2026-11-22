@@ -99,6 +99,13 @@ pub struct Kernel {
     need_resched: bool,
     pub(crate) rng: ChaChaRng,
     pub(crate) stats: Stats,
+    /// The boot images (the kernel's own verified copies), which `process_spawn`
+    /// can start again.
+    pub(crate) images: Vec<(&'static str, Vec<u8>)>,
+    /// Number of processes created by `process_spawn` (for their names).
+    pub(crate) spawned: u64,
+    /// The line being typed on the console.
+    pub(crate) input: kcore::input::Line,
     /// Self-test only: kernel addresses and a live heap object to aim at.
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub(crate) landmarks: Landmarks,
@@ -123,6 +130,9 @@ impl Kernel {
             need_resched: false,
             rng,
             stats: Stats::default(),
+            images: Vec::new(),
+            spawned: 0,
+            input: kcore::input::Line::new(),
             landmarks: Landmarks::default(),
             heap_canary: None,
         }
@@ -153,7 +163,7 @@ impl Kernel {
                     e.refs += 1;
                 }
             }
-            Object::Thread(_) | Object::Console | Object::Entropy => {}
+            Object::Thread(_) | Object::Console | Object::Entropy | Object::Image(_) => {}
         }
     }
 
@@ -192,7 +202,7 @@ impl Kernel {
                     }
                 }
             }
-            Object::Thread(_) | Object::Console | Object::Entropy => {}
+            Object::Thread(_) | Object::Console | Object::Entropy | Object::Image(_) => {}
         }
     }
 
@@ -393,6 +403,22 @@ impl Kernel {
         }
     }
 
+    /// Takes what has been typed on the keyboard or the serial line into the
+    /// current input line, echoing it. Input after a complete line is dropped
+    /// until a process has taken that line (`console_read`).
+    pub(crate) fn poll_input(&mut self) {
+        use kcore::input::Echo;
+        let line = &mut self.input;
+        arch::input::poll(|byte| match line.input(byte) {
+            Echo::None => {}
+            // A typed line is marked, so that it cannot be mistaken for output.
+            Echo::First(c) => crate::kprint!("> {}", c as char),
+            Echo::Char(c) => crate::kprint!("{}", c as char),
+            Echo::Erase => crate::kprint!("\x08 \x08"),
+            Echo::Done => crate::kprint!("\n"),
+        });
+    }
+
     fn name(&self, t: ThreadId) -> &str {
         self.threads.get(t).map_or("?", |th| th.name.as_str())
     }
@@ -460,6 +486,7 @@ impl Kernel {
                 apic::eoi();
                 self.stats.preemptions += 1;
                 self.need_resched = true;
+                self.poll_input();
             }
             SPURIOUS_VECTOR => {}
             // Not caused by the interrupted thread: never blame (kill) it.
@@ -587,12 +614,20 @@ pub fn user_trap(frame: &mut TrapFrame) {
         } else {
             kprintln!("[kernel] system shut down with an error");
         }
+        if !cfg!(feature = "qemu-exit") {
+            kprintln!("[kernel] halted: the machine can be switched off now");
+        }
         arch::shutdown(success);
     }
 }
 
 /// Boot-time construction of the initial processes.
-pub fn init(rng: ChaChaRng, modules: &[(&str, &[u8])], landmarks: Landmarks) {
+pub fn init(
+    rng: ChaChaRng,
+    modules: Vec<(&'static str, Vec<u8>)>,
+    landmarks: Landmarks,
+    flags: u64,
+) {
     let mut k = Kernel::new(rng);
     if cfg!(feature = "selftest") {
         k.landmarks = landmarks;
@@ -603,7 +638,7 @@ pub fn init(rng: ChaChaRng, modules: &[(&str, &[u8])], landmarks: Landmarks) {
         modules
             .iter()
             .find(|(n, _)| *n == name)
-            .map(|(_, d)| *d)
+            .map(|(_, d)| d.as_slice())
             .unwrap_or_else(|| panic!("boot module '{name}' missing"))
     };
 
@@ -677,6 +712,15 @@ pub fn init(rng: ChaChaRng, modules: &[(&str, &[u8])], landmarks: Landmarks) {
             Rights::READ.union(Rights::GRANT)
         ),
     ];
+    let image_count = modules.len();
+    k.images = modules;
+    for i in 0..image_count {
+        initial.push((
+            abi::slot::IMAGE_INIT + i as u64,
+            Object::Image(i as u8),
+            Rights::EXEC.union(Rights::GRANT),
+        ));
+    }
     for (i, p) in probes.iter().enumerate() {
         let i = i as u64;
         initial.push((
@@ -709,6 +753,9 @@ pub fn init(rng: ChaChaRng, modules: &[(&str, &[u8])], landmarks: Landmarks) {
         .expect("capability database invariants");
 
     k.root = Some(init.thread);
+    if let Some(root) = k.threads.get_mut(init.thread) {
+        root.ctx.rdi = flags;
+    }
     k.make_ready(init.thread);
     k.audit(false)
         .expect("initial kernel state is inconsistent");

@@ -6,6 +6,7 @@ pub const IA32_APIC_BASE: u32 = 0x1b;
 pub const IA32_SPEC_CTRL: u32 = 0x48;
 pub const IA32_PRED_CMD: u32 = 0x49;
 pub const IA32_SYSENTER_CS: u32 = 0x174;
+pub const IA32_PAT: u32 = 0x277;
 pub const IA32_SYSENTER_ESP: u32 = 0x175;
 pub const IA32_SYSENTER_EIP: u32 = 0x176;
 pub const IA32_EFER: u32 = 0xc000_0080;

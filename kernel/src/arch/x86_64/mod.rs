@@ -3,8 +3,11 @@
 pub mod apic;
 pub mod cpu;
 pub mod entry;
+pub mod fbcon;
+mod font;
 pub mod gdt;
 pub mod idt;
+pub mod input;
 pub mod msr;
 pub mod port;
 pub mod rng;

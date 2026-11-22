@@ -39,6 +39,7 @@ pub mod cspace;
 #[cfg(feature = "alloc")]
 pub mod elf;
 pub mod hex;
+pub mod input;
 pub mod nospec;
 pub mod rights;
 

@@ -135,8 +135,8 @@ fn put32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-/// CRC-32 (IEEE 802.3), as ZIP requires.
-fn crc32(data: &[u8]) -> u32 {
+/// CRC-32 (IEEE 802.3), as ZIP and GPT require.
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in data {
         crc ^= u32::from(byte);
@@ -158,6 +158,10 @@ This package boots a *test kernel* in QEMU and runs the adversarial security
 suite: untrusted processes attack the kernel from every angle, and the kernel
 must stop every attack, audit its own state after every trap and get every
 resource back. It takes about half a minute; the output appears in the window.
+
+Afterwards Kalkan's shell waits for commands. Type help to see them: you can
+start processes, let one attack the kernel (attacks, then attack 1), watch and
+kill them. Type exit to shut down.
 
 Requirements: QEMU for x86-64 with UEFI firmware (OVMF)
   Windows        winget install SoftwareFreedomConservancy.QEMU

@@ -42,7 +42,9 @@ fn fact(boot: &Boot, marker: &str) -> Result<String> {
 
 /// Lines printed by user processes (the kernel prefixes them with the name).
 fn from_user(line: &str) -> bool {
-    line.starts_with("[init]") || line.starts_with("[sandbox]") || line.starts_with("[probe")
+    ["[init]", "[sandbox]", "[probe", "[job"]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
 }
 
 /// Problems shared by every boot that runs the suite to the end.
@@ -91,8 +93,19 @@ fn common_problems(boot: &qemu::Boot, problems: &mut Vec<String>) {
 /// `apic` is the local APIC mode the kernel must have chosen on this CPU.
 fn suite(esp: &Path, machine: &Machine<'_>, log: &str, echo: bool, apic: &str) -> Result<Facts> {
     step(&format!(
-        "security suite on {} RAM, CPU `{}`",
-        machine.memory, machine.cpu
+        "security suite on {} RAM, CPU `{}`{}{}",
+        machine.memory,
+        machine.cpu,
+        if machine.graphics {
+            ""
+        } else {
+            ", no graphics adapter"
+        },
+        if esp.is_file() {
+            ", booted from the disk image"
+        } else {
+            ""
+        }
     ));
     // A bootloader panic (for example: too little memory) ends the run right away.
     let boot = qemu::boot(esp, machine, log, SUITE_TIMEOUT, echo, Some("PANIC: "))?;
@@ -106,6 +119,11 @@ fn suite(esp: &Path, machine: &Machine<'_>, log: &str, echo: bool, apic: &str) -
         "on a test kernel...",
         "--- process life cycle",
         &format!("local APIC in {apic} mode"),
+        if machine.graphics {
+            "[PASS] Framebuffer console mapping"
+        } else {
+            "[console] no usable framebuffer: serial port only"
+        },
     ] {
         if !boot.has(required) {
             problems.push(format!("missing log line: {required}"));
@@ -218,6 +236,62 @@ fn production_kernel(esp: &Path) -> Result<()> {
     let tests = fact(&boot, "PASS - all ")?;
     println!("    PASSED: {tests} security tests; probes and diagnostics absent, addresses hidden");
     Ok(())
+}
+
+/// The interactive shell, driven over the serial line: after the suite, the
+/// root task reads commands, starts processes from the verified sandbox image,
+/// lets one attack the kernel, kills another, and shuts down on request.
+fn shell(esp: &Path) -> Result<()> {
+    step("interactive shell (typed over the serial line)");
+    let dir = variant(esp, "shell", |_, conf| {
+        conf.push("    cmdline: shell".into());
+        Ok(())
+    })?;
+    let script = [
+        ("Kalkan shell: type", "help\n"),
+        ("exit          shut down", "ps\n"),
+        ("root task (this shell)", "spin\n"),
+        ("job 1 started", "ps\n"),
+        ("job 1  spin", "attack 1\n"),
+        ("result: killed: page fault", "kill 1\n"),
+        ("job 1 killed", "caps\n"),
+        ("capabilities: everything the root task can do", "mem\n"),
+        ("memory budget:", "frobnicate\n"),
+        ("unknown command \"frobnicate\"", "exit\n"),
+    ];
+    let log = "kalkan-shell.log";
+    let (boot, done) = qemu::boot_scripted(&dir, &Machine::default(), log, SUITE_TIMEOUT, &script)?;
+    let mut problems = Vec::new();
+    common_problems(&boot, &mut problems);
+    if done != script.len() {
+        problems.push(format!(
+            "the shell stopped answering after {done} of {} commands",
+            script.len()
+        ));
+    }
+    for required in [
+        // The kernel echoes what is typed, marked as input.
+        "> help",
+        "> attack 1",
+        "process 'job00' created from image 'sandbox'",
+        "a new process tries to read kernel code",
+        "[kernel] thread 'job00' killed",
+        "boot image",
+        "[init] shell closed",
+    ] {
+        if !boot.has(required) {
+            problems.push(format!("missing log line: {required}"));
+        }
+    }
+    if problems.is_empty() {
+        println!("    PASSED: {done} commands typed, answered and echoed; clean shutdown");
+        Ok(())
+    } else {
+        Err(format!(
+            "interactive shell failed (see target/{log}): {}",
+            problems.join("; ")
+        ))
+    }
 }
 
 /// Different boots must not share their address space layout.
@@ -448,8 +522,9 @@ fn fail_closed_cpu_checks(esp: &Path) -> Result<()> {
 
 /// Runs every scenario. With `quick`, only the suite on the default machine and
 /// one tamper test are run. `esp` holds a test kernel, `production` (not needed
-/// with `quick`) a normal one.
-pub fn run(esp: &Path, production: Option<&Path>, quick: bool) -> Result<()> {
+/// with `quick`) a normal one, and `plain` (likewise) the test kernel that
+/// `cargo xtask run` boots, without the audit after every trap.
+pub fn run(esp: &Path, production: Option<&Path>, plain: Option<&Path>, quick: bool) -> Result<()> {
     // The local APIC is programmed through MSRs (x2APIC) when the CPU supports it
     // and through MMIO (xAPIC) otherwise: both paths are exercised.
     let x2apic = Machine {
@@ -460,16 +535,24 @@ pub fn run(esp: &Path, production: Option<&Path>, quick: bool) -> Result<()> {
     if !quick {
         let small = suite(
             esp,
+            // The small machine also has no graphics adapter: the kernel must
+            // do without its screen console.
             &Machine {
                 memory: "128M",
                 cpu: "max,-x2apic",
+                graphics: false,
             },
             "kalkan-test-128M.log",
             false,
             "xAPIC",
         )?;
+        // The large machine boots from the disk image for USB sticks instead of
+        // a directory: a real FAT32 file system on a GUID partition table, read
+        // by the firmware's and the bootloader's own drivers.
+        let disk = target_dir().join("kalkan-test.img");
+        write(&disk, &crate::image::build(esp)?)?;
         let large = suite(
-            esp,
+            &disk,
             &Machine {
                 memory: "5G",
                 ..x2apic
@@ -479,7 +562,17 @@ pub fn run(esp: &Path, production: Option<&Path>, quick: bool) -> Result<()> {
             "x2APIC",
         )?;
         randomisation(&[default, small, large])?;
+        // The audit's own allocations change the kernel's memory use, so the
+        // suite must also hold without it.
+        suite(
+            plain.ok_or("no plain test kernel was built")?,
+            &x2apic,
+            "kalkan-test-plain.log",
+            false,
+            "x2APIC",
+        )?;
         production_kernel(production.ok_or("no production kernel was built")?)?;
+        shell(esp)?;
         fail_closed_cpu_checks(esp)?;
     }
     boot_chain_tampering(esp, quick)?;

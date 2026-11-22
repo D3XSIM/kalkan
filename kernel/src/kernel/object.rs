@@ -44,6 +44,8 @@ pub enum Object {
     Console,
     /// The kernel's random number generator.
     Entropy,
+    /// A boot image (by index): a program that was verified at boot.
+    Image(u8),
 }
 
 impl CapObject for Object {
@@ -68,6 +70,7 @@ impl Object {
             Self::Endpoint(_) => abi::obj::ENDPOINT,
             Self::Console => abi::obj::CONSOLE,
             Self::Entropy => abi::obj::ENTROPY,
+            Self::Image(_) => abi::obj::IMAGE,
         }
     }
 }

@@ -135,6 +135,9 @@ pub struct CapInfo {
     pub rights: Rights,
     /// Badge.
     pub badge: u64,
+    /// One more fact about the object: the state of a thread
+    /// ([`abi::thread_state`]), the bytes left in a memory budget, otherwise 0.
+    pub detail: u64,
 }
 
 /// Inspects a capability.
@@ -145,6 +148,7 @@ pub fn cap_info(slot: u64) -> Result<CapInfo> {
         obj_type: r.rdi,
         rights: Rights::from_bits(r.rsi).unwrap_or_default(),
         badge: r.rdx,
+        detail: r.r10,
     })
 }
 
@@ -227,7 +231,8 @@ pub fn thread_kill(thread: u64) -> Result<()> {
 /// Aggregate kernel resource usage (see [`kernel_stats`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KernelStats {
-    /// Free physical frames.
+    /// Physical frames that are free or held by the kernel heap for reuse (so
+    /// that the heap growing to its working size does not look like a leak).
     pub free_frames: u64,
     /// Bytes allocated on the kernel heap.
     pub heap_bytes: u64,
@@ -288,6 +293,50 @@ pub fn kernel_layout(console: u64) -> Result<KernelLayout> {
         stack: r.r10,
         heap: r.r8,
     })
+}
+
+/// A line of console input (see [`console_read`]).
+#[derive(Clone, Copy, Debug)]
+pub struct InputLine {
+    bytes: [u8; 40],
+    len: usize,
+}
+
+impl InputLine {
+    /// The text of the line (printable ASCII, without the line end).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len.min(self.bytes.len())]).unwrap_or("")
+    }
+}
+
+/// Returns the next line typed on the keyboard or the serial line, or `None` if
+/// no line is complete yet; never blocks (requires `READ` on the console cap).
+pub fn console_read(console: u64) -> Result<Option<InputLine>> {
+    let r = sys(abi::sys::CONSOLE_READ, [console, 0, 0, 0, 0, 0]);
+    r.status()?;
+    if r.rdi == 0 {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; 40];
+    for (i, word) in [r.rsi, r.rdx, r.r10, r.r8, r.r9].into_iter().enumerate() {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(Some(InputLine {
+        bytes,
+        len: r.rdi as usize,
+    }))
+}
+
+/// Creates a new, inactive process from a boot image and puts its thread and
+/// address space capabilities into two free slots (requires `EXEC` on the image
+/// capability).
+pub fn process_spawn(image: u64, thread_dst: u64, vspace_dst: u64) -> Result<()> {
+    sys(
+        abi::sys::PROCESS_SPAWN,
+        [image, thread_dst, vspace_dst, 0, 0, 0],
+    )
+    .status()
 }
 
 fn cap_arg(cap: Option<u64>) -> u64 {

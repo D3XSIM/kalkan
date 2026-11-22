@@ -117,6 +117,8 @@ impl Kernel {
             },
             sys::KERNEL_STATS => self.sys_kernel_stats(t, cspace, a[0]),
             sys::KERNEL_LAYOUT => self.sys_kernel_layout(t, cspace, a[0]),
+            sys::CONSOLE_READ => self.sys_console_read(t, cspace, a[0]),
+            sys::PROCESS_SPAWN => self.sys_process_spawn(cspace, a[0], a[1], a[2]),
             _ => Err(Error::NoSys),
         };
         self.finish_syscall(t, result);
@@ -218,9 +220,11 @@ impl Kernel {
         if self.caps.lookup(cs, slot, Rights::READ)?.object != Object::Console {
             return Err(Error::WrongType);
         }
+        // Frames the kernel heap holds count as available: the heap keeps pages
+        // for reuse, and whether its *contents* leak shows in the heap bytes.
         let (free, _) = mm::frame::stats();
         let values = [
-            free as u64,
+            free as u64 + mm::kspace::heap_frames(),
             mm::heap::allocated() as u64,
             self.caps.len() as u64,
             self.threads.len() as u64,
@@ -284,10 +288,102 @@ impl Kernel {
     fn sys_cap_info(&mut self, t: ThreadId, cs: CSpaceId, slot: u64) -> SysResult {
         let cap = self.caps.get(cs, slot)?;
         let (ty, rights, badge) = (cap.object.type_code(), cap.rights.bits(), cap.badge);
+        // One more fact about the object itself: the state of a thread, what is
+        // left of a budget.
+        let detail = match cap.object {
+            Object::Thread(id) => match self.threads.get(id) {
+                Some(th) if !th.zombie => match th.state {
+                    ThreadState::Inactive => abi::thread_state::INACTIVE,
+                    ThreadState::Ready => abi::thread_state::READY,
+                    _ => abi::thread_state::BLOCKED,
+                },
+                _ => abi::thread_state::DEAD,
+            },
+            Object::Untyped(id) => self.untypeds.get(id).map_or(0, |u| u.remaining),
+            _ => 0,
+        };
         let th = self.threads.get_mut(t).ok_or(Error::Dead)?;
         th.ctx.rdi = ty;
         th.ctx.rsi = rights;
         th.ctx.rdx = badge;
+        th.ctx.r10 = detail;
+        Ok(())
+    }
+
+    /// Hands the next complete line of console input to the caller, in registers.
+    fn sys_console_read(&mut self, t: ThreadId, cs: CSpaceId, slot: u64) -> SysResult {
+        if self.caps.lookup(cs, slot, Rights::READ)?.object != Object::Console {
+            return Err(Error::WrongType);
+        }
+        self.poll_input();
+        let (bytes, len) = self
+            .input
+            .take()
+            .unwrap_or(([0; kcore::input::MAX_LINE], 0));
+        let word = |i: usize| {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+            u64::from_le_bytes(w)
+        };
+        let th = self.threads.get_mut(t).ok_or(Error::Dead)?;
+        th.ctx.rdi = len as u64;
+        [th.ctx.rsi, th.ctx.rdx, th.ctx.r10, th.ctx.r8, th.ctx.r9] =
+            [word(0), word(1), word(2), word(3), word(4)];
+        Ok(())
+    }
+
+    /// Creates an inactive process from a boot image. Its memory is not charged
+    /// to a budget; the number of processes is bounded by the kernel's tables.
+    fn sys_process_spawn(
+        &mut self,
+        cs: CSpaceId,
+        image_slot: u64,
+        thread_dst: u64,
+        vspace_dst: u64,
+    ) -> SysResult {
+        let index = match self.caps.lookup(cs, image_slot, Rights::EXEC)?.object {
+            Object::Image(i) => usize::from(i),
+            _ => return Err(Error::WrongType),
+        };
+        if thread_dst == vspace_dst {
+            return Err(Error::InvalidArgument);
+        }
+        if thread_dst == abi::slot::NULL || vspace_dst == abi::slot::NULL {
+            return Err(Error::BadSlot);
+        }
+        if !self.caps.is_free(cs, thread_dst)? || !self.caps.is_free(cs, vspace_dst)? {
+            return Err(Error::SlotOccupied);
+        }
+        let name = alloc::format!("job{:02}", self.spawned % 100);
+        // The image is lent to the loader and put back afterwards.
+        let (image, bytes) = self
+            .images
+            .get_mut(index)
+            .map(|(image, bytes)| (*image, core::mem::take(bytes)))
+            .ok_or(Error::Dead)?;
+        let loaded = super::loader::spawn(self, &name, &bytes);
+        if let Some(slot) = self.images.get_mut(index) {
+            slot.1 = bytes;
+        }
+        let process = loaded.map_err(|_| Error::OutOfMemory)?;
+        self.spawned += 1;
+        for (slot, object) in [
+            (thread_dst, Object::Thread(process.thread)),
+            (vspace_dst, Object::VSpace(process.vspace)),
+        ] {
+            let cap = Capability {
+                object,
+                rights: Rights::ALL,
+                badge: 0,
+            };
+            if self.caps.insert_root(cs, slot, cap).is_err() {
+                // Cannot happen (both slots were free); never leave half a process.
+                self.finish_thread(process.thread);
+                return Err(Error::OutOfMemory);
+            }
+            self.retain(&object);
+        }
+        kprintln!("[kernel] process '{name}' created from image '{image}'");
         Ok(())
     }
 

@@ -19,7 +19,17 @@ her programı doğrular ve her CI çalıştırmasında güvenilmeyen bir süreci
 sandbox'tan kaçmaya çalıştığı saldırgan bir test paketiyle gelir.
 
 <p align="center">
-  <img src="docs/assets/demo.svg" width="100%" alt="Kalkan QEMU'da açılıyor: çekirdek donanım korumalarını ve açılış modüllerini doğruluyor, ardından güvenilmeyen süreçler saldırıyor; her saldırı engelleniyor ve 143 güvenlik testinin hepsi geçiyor">
+  <img src="docs/assets/demo.svg" width="100%" alt="Kalkan QEMU'da açılıyor: çekirdek donanım korumalarını ve açılış modüllerini doğruluyor, ardından güvenilmeyen süreçler saldırıyor; her saldırı engelleniyor ve 154 güvenlik testinin hepsi geçiyor">
+</p>
+
+<p align="center">
+  <img src="docs/assets/screen.png" width="720" alt="Kalkan'ın kendi ekran konsolu: 154 güvenlik testinin hepsi geçti, sistem temiz kapandı">
+  <br><sub>Kalkan'ın kendi ekran konsolu, kendi yazı tipiyle (<code>cargo xtask run --window</code>).</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/shell.png" width="720" alt="Kalkan'ın kabuğu: help, başlatılıp listelenen bir süreç, yığınında kod çalıştırmayı deneyip sayfa hatasıyla öldürülen bir süreç ve öldürülen ilk süreç">
+  <br><sub>Testlerden sonra kabuk: doğrulanmış imajdan süreç başlat, birine çekirdeğe saldırt, diğerini öldür.</sub>
 </p>
 
 ## Bir dakikada dene
@@ -36,10 +46,20 @@ Rust kurmana gerek yok. [Son sürüm sayfasından](https://github.com/D3XSIM/kal
 
 Yaklaşık yarım dakikada çekirdeğin kendi donanım korumalarını ve açılış
 modüllerini doğrulamasını, ardından her yönden saldıran güvenilmeyen süreçlere
-karşı koymasını izlersin: toplam 143 güvenlik testi. Paketteki çekirdek bir [test çekirdeğidir](docs/ARCHITECTURE.md#test-kernels)
+karşı koymasını izlersin: toplam 154 güvenlik testi. Paketteki çekirdek bir [test çekirdeğidir](docs/ARCHITECTURE.md#test-kernels)
 (CI'ın denetlediği yapılandırmanın aynısı); önyükleyici içindeki her dosyayı
 çalıştırmadan önce BLAKE2b-512 özetiyle doğrular. Aynı paketi kendin üretmek için:
 `cargo xtask dist`.
+
+Testler bitince Kalkan'ın kabuğu seni bekler: `help` komutları listeler, `attacks`
+53 saldırıyı gösterir, `attack 1` ilkini deneyen yeni bir süreç başlatır; `spin`,
+`ps` ve `kill 1` bir süreci başlatır, listeler ve öldürür; `caps` kök görevin
+elindeki bütün yetkileri gösterir; `exit` sistemi kapatır.
+
+**Gerçek bilgisayarda:** sürüm sayfasındaki `kalkan-v0.3.0-usb.img` dosyasını
+[Rufus](https://rufus.ie) ya da [balenaEtcher](https://etcher.balena.io) ile bir
+USB belleğe yaz, Secure Boot'u kapat ve USB'den aç. Kalkan gerçek donanımda henüz
+hiç denenmedi; ne olduysa [bize bildir](https://github.com/D3XSIM/kalkan/issues/new?template=hardware_report.yml).
 
 ## Kır beni 🎯
 
@@ -88,7 +108,7 @@ Yapabileceğin en değerli katkı, bağımsız bir insan incelemesidir.
   sabitlenmiş önyükleyici. Önyükleyici çekirdeği ve modülleri doğrular; çekirdek
   modülleri içine gömülü özetlerle **bir kez daha** doğrular. Kurcalama CI'da test
   edilir.
-- ⚔️ **Saldırgan test paketi** — 143 açılış zamanı güvenlik kontrolü: 67 kaçış
+- ⚔️ **Saldırgan test paketi** — 154 açılış zamanı güvenlik kontrolü: 70 kaçış
   denemesi yapan bir sandbox, her biri tek bir donanım düzeyi saldırı deneyen
   **54 sonda süreci** (çekirdeğin kodu, verisi, yığını, heap'i ve fiziksel bellek
   haritası — **gerçek, rastgele adreslerinde** —, W^X, ayrıcalıklı komutlar, ring

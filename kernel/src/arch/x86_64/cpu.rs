@@ -264,6 +264,24 @@ pub fn enable_mitigations(f: &Features) -> (bool, bool) {
     (f.ibpb, f.stibp)
 }
 
+/// Makes page-table entries with only the write-through bit set map their page
+/// *write-combining* (page attribute table entry 1), which is what a framebuffer
+/// wants: uncached writes of whole pixels would be very slow. No other kernel
+/// mapping uses that entry. Returns `false` on a CPU without a PAT.
+pub fn enable_write_combining() -> bool {
+    if cpuid(1, 0)[3] & (1 << 16) == 0 {
+        return false;
+    }
+    // SAFETY: CPUID advertises the PAT, so IA32_PAT exists; only entry 1 changes
+    // (from write-through to write-combining, encoding 1), and nothing is mapped
+    // through it yet.
+    unsafe {
+        let pat = msr::read(msr::IA32_PAT);
+        msr::write(msr::IA32_PAT, (pat & !0xff00) | 0x0100);
+    }
+    true
+}
+
 /// Indirect Branch Prediction Barrier: prevents branch predictor state trained by
 /// one address space from steering speculation in another (Spectre v2).
 pub fn ibpb() {
