@@ -242,7 +242,7 @@ pub struct KernelStats {
     pub threads: u64,
     /// Live frame objects.
     pub frames: u64,
-    /// Live endpoints.
+    /// Live IPC objects: endpoints and notifications.
     pub endpoints: u64,
 }
 
@@ -339,6 +339,129 @@ pub fn process_spawn(image: u64, thread_dst: u64, vspace_dst: u64) -> Result<()>
     .status()
 }
 
+/// Signals a notification: sets the badge of the capability (bit 0 if it is
+/// unbadged) in its word and wakes one waiting thread. Never blocks (requires
+/// `WRITE` on the notification).
+pub fn notify_signal(notification: u64) -> Result<()> {
+    sys(abi::sys::NOTIFY_SIGNAL, [notification, 0, 0, 0, 0, 0]).status()
+}
+
+/// Blocks until a notification has been signalled; returns the signalled bits
+/// and clears them (requires `READ` on the notification).
+pub fn notify_wait(notification: u64) -> Result<u64> {
+    let r = sys(abi::sys::NOTIFY_WAIT, [notification, 0, 0, 0, 0, 0]);
+    r.status()?;
+    Ok(r.rdi)
+}
+
+/// Returns and clears the bits signalled so far, 0 if none; never blocks
+/// (requires `READ` on the notification).
+pub fn notify_poll(notification: u64) -> Result<u64> {
+    let r = sys(abi::sys::NOTIFY_POLL, [notification, 0, 0, 0, 0, 0]);
+    r.status()?;
+    Ok(r.rdi)
+}
+
+/// Has the kernel signal `notification` whenever input is ready: a typed line
+/// for [`console_read`] in line mode, events for [`input_read`] in event mode
+/// (at once if some are already waiting); `None` removes the binding (requires
+/// `READ` on the console and `WRITE` on the notification).
+pub fn console_notify(console: u64, notification: Option<u64>) -> Result<()> {
+    sys(
+        abi::sys::CONSOLE_NOTIFY,
+        [console, cap_arg(notification), 0, 0, 0, 0],
+    )
+    .status()
+}
+
+/// The screen's geometry (see [`screen_info`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScreenInfo {
+    /// Pixels per row.
+    pub width: u64,
+    /// Rows the holder may draw: every row above the kernel's strip.
+    pub height: u64,
+    /// Bytes per row of pixels.
+    pub pitch: u64,
+    /// Pixel format (see [`abi::screen`]).
+    pub format: u64,
+    /// Size of the mapping [`screen_map`] creates, in bytes.
+    pub bytes: u64,
+}
+
+/// The screen's geometry (requires `READ` on a screen capability).
+pub fn screen_info(screen: u64) -> Result<ScreenInfo> {
+    let r = sys(abi::sys::SCREEN_INFO, [screen, 0, 0, 0, 0, 0]);
+    r.status()?;
+    Ok(ScreenInfo {
+        width: r.rdi,
+        height: r.rsi,
+        pitch: r.rdx,
+        format: r.r10,
+        bytes: r.r8,
+    })
+}
+
+/// Maps the screen's pixels read-write at `vaddr` in `vspace` (requires `WRITE`
+/// on the screen and on the address space).
+pub fn screen_map(screen: u64, vspace: u64, vaddr: u64) -> Result<()> {
+    sys(abi::sys::SCREEN_MAP, [screen, vspace, vaddr, 0, 0, 0]).status()
+}
+
+/// Removes the mapping made through `screen`.
+///
+/// # Safety
+///
+/// No Rust reference to the mapped pixels may be used afterwards.
+pub unsafe fn screen_unmap(screen: u64) -> Result<()> {
+    sys(abi::sys::SCREEN_UNMAP, [screen, 0, 0, 0, 0, 0]).status()
+}
+
+/// Selects line mode ([`abi::input::LINES`]) or event mode
+/// ([`abi::input::EVENTS`]) for console input (requires `READ` on the console).
+pub fn input_mode(console: u64, mode: u64) -> Result<()> {
+    sys(abi::sys::INPUT_MODE, [console, mode, 0, 0, 0, 0]).status()
+}
+
+/// Up to five input events taken by [`input_read`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputEvents {
+    count: usize,
+    words: [u64; 5],
+}
+
+impl InputEvents {
+    /// Number of events.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// `true` if no event was queued.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The events, oldest first (words of an unknown kind are skipped).
+    pub fn iter(&self) -> impl Iterator<Item = abi::input::Event> + '_ {
+        self.words[..self.count]
+            .iter()
+            .filter_map(|&w| abi::input::Event::decode(w))
+    }
+}
+
+/// Takes up to five queued input events; never blocks (requires `READ` on the
+/// console, which must be in event mode).
+pub fn input_read(console: u64) -> Result<InputEvents> {
+    let r = sys(abi::sys::INPUT_READ, [console, 0, 0, 0, 0, 0]);
+    r.status()?;
+    Ok(InputEvents {
+        count: (r.rdi as usize).min(5),
+        words: [r.rsi, r.rdx, r.r10, r.r8, r.r9],
+    })
+}
+
 fn cap_arg(cap: Option<u64>) -> u64 {
     cap.unwrap_or(abi::NO_CAP)
 }
@@ -397,6 +520,7 @@ pub fn reply(msg: [u64; 4]) -> Result<()> {
     sys(abi::sys::EP_REPLY, [msg[0], msg[1], msg[2], msg[3], 0, 0]).status()
 }
 
+pub mod desktop;
 pub mod selftest;
 
 static CONSOLE: AtomicU64 = AtomicU64::new(abi::slot::NULL);

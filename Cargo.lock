@@ -7,6 +7,21 @@ name = "kalkan-core"
 version = "0.3.0"
 
 [[package]]
+name = "kalkan-desktop"
+version = "0.3.0"
+dependencies = [
+ "kalkan-gui",
+ "libkalkan",
+]
+
+[[package]]
+name = "kalkan-gui"
+version = "0.3.0"
+dependencies = [
+ "kalkan-core",
+]
+
+[[package]]
 name = "kalkan-init"
 version = "0.3.0"
 dependencies = [

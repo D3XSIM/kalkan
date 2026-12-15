@@ -134,6 +134,27 @@ fn ambient_authority(a: &mut Attacker, test_kernel: bool) {
         k::console_read(slot::CONSOLE),
         Error::PermissionDenied,
     );
+    // Input events (every keystroke and mouse move) need READ just the same.
+    a.expect(
+        "switch the console to input events with a write-only console",
+        k::input_mode(slot::CONSOLE, abi::input::EVENTS),
+        Error::PermissionDenied,
+    );
+    a.expect(
+        "switch the console back to typed lines with a write-only console",
+        k::input_mode(slot::CONSOLE, abi::input::LINES),
+        Error::PermissionDenied,
+    );
+    a.expect(
+        "read keystrokes and mouse moves with a write-only console",
+        k::input_read(slot::CONSOLE),
+        Error::PermissionDenied,
+    );
+    a.expect(
+        "read input events through its read-only frame",
+        k::input_read(slot::SHARED_FRAME),
+        Error::WrongType,
+    );
     a.expect(
         "start a process without an image capability",
         k::process_spawn(abi::slot::IMAGE_SANDBOX, SCRATCH, SCRATCH + 1),
@@ -143,6 +164,65 @@ fn ambient_authority(a: &mut Attacker, test_kernel: bool) {
         "start a process through its console capability",
         k::process_spawn(slot::CONSOLE, SCRATCH, SCRATCH + 1),
         Error::PermissionDenied,
+    );
+    // Notifications: being told about keystrokes needs READ on the console too,
+    // and no other capability doubles as a notification.
+    a.expect(
+        "be woken by keystrokes with a write-only console",
+        k::console_notify(slot::CONSOLE, Some(slot::ENDPOINT)),
+        Error::PermissionDenied,
+    );
+    a.expect(
+        "signal through its console capability",
+        k::notify_signal(slot::CONSOLE),
+        Error::WrongType,
+    );
+    a.expect(
+        "signal through its endpoint capability",
+        k::notify_signal(slot::ENDPOINT),
+        Error::WrongType,
+    );
+    a.expect(
+        "wait for signals on its send-only endpoint",
+        k::notify_wait(slot::ENDPOINT),
+        Error::PermissionDenied,
+    );
+    a.expect(
+        "read signal bits without a notification",
+        k::notify_poll(SCRATCH),
+        Error::EmptySlot,
+    );
+    // The screen: the sandbox holds none, and nothing it holds doubles as one.
+    a.expect(
+        "use the root task's screen slot",
+        k::screen_info(abi::slot::SCREEN),
+        Error::EmptySlot,
+    );
+    a.expect(
+        "map the screen without a screen capability",
+        k::screen_map(abi::slot::SCREEN, slot::VSPACE, selftest::SCREEN_VA),
+        Error::EmptySlot,
+    );
+    a.expect(
+        "read the screen's geometry through its write-only console",
+        k::screen_info(slot::CONSOLE),
+        Error::PermissionDenied,
+    );
+    a.expect(
+        "map its console capability as the screen",
+        k::screen_map(slot::CONSOLE, slot::VSPACE, selftest::SCREEN_VA),
+        Error::WrongType,
+    );
+    a.expect(
+        "map its address space capability as the screen",
+        k::screen_map(slot::VSPACE, slot::VSPACE, selftest::SCREEN_VA),
+        Error::WrongType,
+    );
+    a.expect(
+        "unmap the screen through its console capability",
+        // SAFETY: the console is not a screen: the call fails and unmaps nothing.
+        unsafe { k::screen_unmap(slot::CONSOLE) },
+        Error::WrongType,
     );
 }
 

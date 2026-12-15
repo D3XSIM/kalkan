@@ -64,7 +64,7 @@ pub mod sys {
     /// release everything it owns. Requires `WRITE` on the thread capability.
     pub const THREAD_KILL: u64 = 18;
     /// `kernel_stats(console) -> (available frames, heap bytes, capabilities, threads,
-    /// frame objects, endpoints)` — aggregate kernel resource usage. Requires `READ`
+    /// frame objects, endpoints + notifications)` — aggregate kernel resource usage. Requires `READ`
     /// on a console capability. **Test kernels only** (`selftest` feature); other
     /// kernels return [`super::Error::NoSys`].
     pub const KERNEL_STATS: u64 = 19;
@@ -83,8 +83,49 @@ pub mod sys {
     /// thread and address space capabilities into two free slots. Requires `EXEC`
     /// on the image capability.
     pub const PROCESS_SPAWN: u64 = 22;
+    /// `notify_signal(notification)` — set the badge of the capability (or bit 0
+    /// if it is unbadged) in the notification's word and wake one waiting
+    /// thread. Never blocks. Requires `WRITE` on the notification.
+    pub const NOTIFY_SIGNAL: u64 = 23;
+    /// `notify_wait(notification) -> bits` — block until the word is non-zero,
+    /// then return it and clear it. Requires `READ` on the notification.
+    pub const NOTIFY_WAIT: u64 = 24;
+    /// `notify_poll(notification) -> bits` — like `notify_wait`, but returns 0 at
+    /// once if nothing was signalled. Requires `READ` on the notification.
+    pub const NOTIFY_POLL: u64 = 25;
+    /// `console_notify(console, notification)` — signal `notification` whenever
+    /// a typed line is ready for `console_read` (line mode) or input events are
+    /// queued for `input_read` (event mode), so a reader can wait instead of
+    /// polling; [`super::NO_CAP`] removes the binding. Requires `READ` on the
+    /// console and `WRITE` on the notification.
+    pub const CONSOLE_NOTIFY: u64 = 26;
+    /// `screen_info(screen) -> (width, height, pitch, format, bytes)` — the
+    /// screen's geometry: pixels per row, the number of rows the holder may draw
+    /// (every row above the kernel's own strip at the bottom), bytes per row, the
+    /// pixel format (see [`super::screen`]) and the size in bytes of the mapping
+    /// `screen_map` creates. Requires `READ` on a screen capability.
+    pub const SCREEN_INFO: u64 = 27;
+    /// `screen_map(screen, vspace, vaddr)` — map the screen's pixels (the rows
+    /// `screen_info` reports, never the kernel's strip) read-write, never
+    /// executable, at the page-aligned `vaddr`. A capability holds at most one
+    /// mapping; deleting or revoking it removes the mapping. While any mapping
+    /// exists, the kernel draws its console only in its strip. Requires `WRITE`
+    /// on the screen and on the address space.
+    pub const SCREEN_MAP: u64 = 28;
+    /// `screen_unmap(screen)` — remove the mapping made through this capability.
+    pub const SCREEN_UNMAP: u64 = 29;
+    /// `input_mode(console, mode)` — how the keyboard, the mouse and the serial
+    /// line reach user space: as typed lines ([`super::input::LINES`], the
+    /// default) or as events ([`super::input::EVENTS`]). Queued input is
+    /// discarded. Requires `READ` on a console capability.
+    pub const INPUT_MODE: u64 = 30;
+    /// `input_read(console) -> (count, e0, e1, e2, e3, e4)` — take up to five
+    /// queued input events (encoded as in [`super::input`]); `count` is 0 if none
+    /// is queued. Never blocks. Fails with `ESTATE` in line mode. Requires `READ`
+    /// on a console capability.
+    pub const INPUT_READ: u64 = 31;
     /// Number of system calls. Any number `>= COUNT` returns [`super::Error::NoSys`].
-    pub const COUNT: u64 = 23;
+    pub const COUNT: u64 = 32;
 }
 
 /// The fourth value of `cap_info` for a thread capability.
@@ -93,7 +134,7 @@ pub mod thread_state {
     pub const INACTIVE: u64 = 0;
     /// Running or ready to run.
     pub const READY: u64 = 1;
-    /// Waiting in IPC.
+    /// Waiting in IPC or on a notification.
     pub const BLOCKED: u64 = 2;
     /// Terminated.
     pub const DEAD: u64 = 3;
@@ -103,6 +144,9 @@ pub mod thread_state {
 pub mod boot {
     /// The boot configuration asks for the interactive shell (`cmdline: shell`).
     pub const SHELL: u64 = 1 << 0;
+    /// The boot configuration asks for the graphical desktop (`cmdline:
+    /// desktop`); without a screen the root task falls back to the shell.
+    pub const DESKTOP: u64 = 1 << 1;
 }
 
 /// Error codes returned in `rax`. `0` means success.
@@ -198,6 +242,10 @@ pub mod obj {
     pub const ENTROPY: u64 = 7;
     /// A boot image: a program the kernel verified at boot and can start again.
     pub const IMAGE: u64 = 8;
+    /// A notification: a word of signal bits that threads can wait on.
+    pub const NOTIFICATION: u64 = 9;
+    /// The screen: the pixels of the framebuffer, minus the kernel's strip.
+    pub const SCREEN: u64 = 10;
 }
 
 /// Kernel-charged cost (in bytes of the untyped budget) of each retypable object.
@@ -206,6 +254,8 @@ pub mod cost {
     pub const FRAME: u64 = 4096;
     /// Endpoints are small kernel objects.
     pub const ENDPOINT: u64 = 256;
+    /// Notifications are smaller still: one word and a queue of waiters.
+    pub const NOTIFICATION: u64 = 128;
 }
 
 /// Well-known capability slots in the initial capability space of the root task.
@@ -237,13 +287,228 @@ pub mod slot {
     pub const IMAGE_INIT: u64 = 240;
     /// The image of the untrusted sandbox program.
     pub const IMAGE_SANDBOX: u64 = 241;
+    /// The image of the desktop program.
+    pub const IMAGE_DESKTOP: u64 = 242;
+    /// The screen (`READ | WRITE | GRANT`), if the machine has a framebuffer the
+    /// kernel can hand out; otherwise the slot is empty.
+    pub const SCREEN: u64 = 243;
+}
+
+/// The pixel format word of `screen_info`: where each colour channel lies in a
+/// 32-bit pixel, as `(bits, shift)` — byte 0 and 1 for red, 2 and 3 for green,
+/// 4 and 5 for blue.
+pub mod screen {
+    /// Packs the channels into a format word.
+    #[must_use]
+    pub const fn format(red: (u8, u8), green: (u8, u8), blue: (u8, u8)) -> u64 {
+        red.0 as u64
+            | (red.1 as u64) << 8
+            | (green.0 as u64) << 16
+            | (green.1 as u64) << 24
+            | (blue.0 as u64) << 32
+            | (blue.1 as u64) << 40
+    }
+
+    const fn channel(format: u64, at: u32) -> (u8, u8) {
+        ((format >> at) as u8, (format >> (at + 8)) as u8)
+    }
+
+    /// `(bits, shift)` of the red channel.
+    #[must_use]
+    pub const fn red(format: u64) -> (u8, u8) {
+        channel(format, 0)
+    }
+
+    /// `(bits, shift)` of the green channel.
+    #[must_use]
+    pub const fn green(format: u64) -> (u8, u8) {
+        channel(format, 16)
+    }
+
+    /// `(bits, shift)` of the blue channel.
+    #[must_use]
+    pub const fn blue(format: u64) -> (u8, u8) {
+        channel(format, 32)
+    }
+}
+
+/// Input events, as `input_read` returns them: one event per 64-bit word.
+///
+/// | Bits   | Key event (kind [`KEY`])              | Mouse event (kind [`MOUSE`])         |
+/// |--------|---------------------------------------|--------------------------------------|
+/// | 0..8   | kind                                  | kind                                 |
+/// | 8..16  | key code ([`key`])                    | `dx` as `i16` in bits 8..24          |
+/// | 16     | 1 pressed, 0 released                 | (right is positive)                  |
+/// | 24..32 | character typed (ASCII), 0 if none    | `dy` as `i16` in bits 24..40         |
+/// | 32..40 | modifiers held ([`modifier`])         | (down is positive)                   |
+/// | 40..48 | —                                     | buttons held ([`button`])            |
+///
+/// Key codes are the PS/2 scan code set 1 make codes; keys sent with the `E0`
+/// prefix have bit 7 set. The character is what the key types with the
+/// modifiers held (Enter `\n`, Backspace `0x08`, Tab `\t`, Escape `0x1b`); with
+/// Ctrl or Alt held it is still the plain character, so programs decide what a
+/// shortcut means. A byte from the serial line arrives as a pressed key with
+/// code 0 (`\r` becomes `\n`, `0x7f` becomes `0x08`). Consecutive mouse moves
+/// with the same buttons may be merged.
+pub mod input {
+    /// `input_mode`: typed lines for `console_read` (the default).
+    pub const LINES: u64 = 0;
+    /// `input_mode`: events for `input_read`.
+    pub const EVENTS: u64 = 1;
+
+    /// Event kind: a key went down or up.
+    pub const KEY: u8 = 1;
+    /// Event kind: the mouse moved or a button changed.
+    pub const MOUSE: u8 = 2;
+
+    /// Key codes (PS/2 scan code set 1; `0x80 |` for keys with the `E0` prefix).
+    /// Only the keys user space commonly needs are named; every other key
+    /// arrives with its scan code all the same.
+    #[allow(missing_docs)] // the names say it all
+    pub mod key {
+        /// A character from the serial line (no physical key).
+        pub const SERIAL: u8 = 0x00;
+        pub const ESCAPE: u8 = 0x01;
+        pub const BACKSPACE: u8 = 0x0e;
+        pub const TAB: u8 = 0x0f;
+        pub const ENTER: u8 = 0x1c;
+        pub const LEFT_CTRL: u8 = 0x1d;
+        pub const LEFT_SHIFT: u8 = 0x2a;
+        pub const RIGHT_SHIFT: u8 = 0x36;
+        pub const LEFT_ALT: u8 = 0x38;
+        pub const SPACE: u8 = 0x39;
+        pub const CAPS_LOCK: u8 = 0x3a;
+        pub const F1: u8 = 0x3b;
+        pub const F2: u8 = 0x3c;
+        pub const F3: u8 = 0x3d;
+        pub const F4: u8 = 0x3e;
+        pub const F5: u8 = 0x3f;
+        pub const F6: u8 = 0x40;
+        pub const F7: u8 = 0x41;
+        pub const F8: u8 = 0x42;
+        pub const F9: u8 = 0x43;
+        pub const F10: u8 = 0x44;
+        pub const F11: u8 = 0x57;
+        pub const F12: u8 = 0x58;
+        pub const RIGHT_CTRL: u8 = 0x80 | 0x1d;
+        pub const RIGHT_ALT: u8 = 0x80 | 0x38;
+        pub const HOME: u8 = 0x80 | 0x47;
+        pub const UP: u8 = 0x80 | 0x48;
+        pub const PAGE_UP: u8 = 0x80 | 0x49;
+        pub const LEFT: u8 = 0x80 | 0x4b;
+        pub const RIGHT: u8 = 0x80 | 0x4d;
+        pub const END: u8 = 0x80 | 0x4f;
+        pub const DOWN: u8 = 0x80 | 0x50;
+        pub const PAGE_DOWN: u8 = 0x80 | 0x51;
+        pub const INSERT: u8 = 0x80 | 0x52;
+        pub const DELETE: u8 = 0x80 | 0x53;
+        /// The left "Windows" key.
+        pub const LEFT_GUI: u8 = 0x80 | 0x5b;
+        pub const RIGHT_GUI: u8 = 0x80 | 0x5c;
+        pub const MENU: u8 = 0x80 | 0x5d;
+        /// Pause: pressing it sends `E1 1D 45 E1 9D C5` and releasing it
+        /// sends nothing, so its press and its release arrive together.
+        pub const PAUSE: u8 = 0x80 | 0x45;
+        /// Print Screen (`E0 37`).
+        pub const PRINT_SCREEN: u8 = 0x80 | 0x37;
+    }
+
+    /// Modifier bits of a key event.
+    #[allow(missing_docs)] // the names say it all
+    pub mod modifier {
+        pub const SHIFT: u8 = 1 << 0;
+        pub const CTRL: u8 = 1 << 1;
+        pub const ALT: u8 = 1 << 2;
+        pub const CAPS_LOCK: u8 = 1 << 3;
+        /// A "Windows" key is held.
+        pub const GUI: u8 = 1 << 4;
+    }
+
+    /// Mouse button bits.
+    #[allow(missing_docs)] // the names say it all
+    pub mod button {
+        pub const LEFT: u8 = 1 << 0;
+        pub const RIGHT: u8 = 1 << 1;
+        pub const MIDDLE: u8 = 1 << 2;
+    }
+
+    /// One input event.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Event {
+        /// A key went down (again, when it repeats) or up.
+        Key {
+            /// Which key ([`key`]).
+            code: u8,
+            /// `true` when the key went down.
+            pressed: bool,
+            /// The character the key types (ASCII), 0 if none.
+            ch: u8,
+            /// The modifiers held ([`modifier`]).
+            modifiers: u8,
+        },
+        /// The mouse moved or a button changed.
+        Mouse {
+            /// Movement to the right, in mouse units.
+            dx: i16,
+            /// Movement downwards, in mouse units.
+            dy: i16,
+            /// The buttons held after the event ([`button`]).
+            buttons: u8,
+        },
+    }
+
+    impl Event {
+        /// The event as `input_read` returns it.
+        #[must_use]
+        pub const fn encode(self) -> u64 {
+            match self {
+                Self::Key {
+                    code,
+                    pressed,
+                    ch,
+                    modifiers,
+                } => {
+                    KEY as u64
+                        | (code as u64) << 8
+                        | (pressed as u64) << 16
+                        | (ch as u64) << 24
+                        | (modifiers as u64) << 32
+                }
+                Self::Mouse { dx, dy, buttons } => {
+                    MOUSE as u64
+                        | (dx as u16 as u64) << 8
+                        | (dy as u16 as u64) << 24
+                        | (buttons as u64) << 40
+                }
+            }
+        }
+
+        /// Decodes a word from `input_read`; `None` for an unknown kind.
+        #[must_use]
+        pub const fn decode(word: u64) -> Option<Self> {
+            match word as u8 {
+                KEY => Some(Self::Key {
+                    code: (word >> 8) as u8,
+                    pressed: (word >> 16) & 1 != 0,
+                    ch: (word >> 24) as u8,
+                    modifiers: (word >> 32) as u8,
+                }),
+                MOUSE => Some(Self::Mouse {
+                    dx: (word >> 8) as u16 as i16,
+                    dy: (word >> 24) as u16 as i16,
+                    buttons: (word >> 40) as u8,
+                }),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// Number of *probe* processes a test kernel (`selftest` feature) creates at boot
 /// besides the sandbox: extra, never-started instances of the sandbox image. The
 /// self-test suite starts each one to perform a single attack that is expected to
 /// get it killed. Other kernels create none.
-pub const PROBE_COUNT: u64 = 60;
+pub const PROBE_COUNT: u64 = 61;
 
 /// Number of slots in every capability space.
 pub const CSPACE_SLOTS: usize = 256;
@@ -300,6 +565,48 @@ mod tests {
         }
         assert_eq!(Error::from_raw(0), None);
         assert_eq!(Error::from_raw(14), None);
+    }
+
+    #[test]
+    fn input_events_roundtrip() {
+        use input::Event;
+        let events = [
+            Event::Key {
+                code: input::key::ENTER,
+                pressed: true,
+                ch: b'\n',
+                modifiers: input::modifier::SHIFT | input::modifier::GUI,
+            },
+            Event::Key {
+                code: input::key::LEFT_GUI,
+                pressed: false,
+                ch: 0,
+                modifiers: 0,
+            },
+            Event::Mouse {
+                dx: -300,
+                dy: 255,
+                buttons: input::button::LEFT | input::button::MIDDLE,
+            },
+            Event::Mouse {
+                dx: i16::MIN,
+                dy: i16::MAX,
+                buttons: 0,
+            },
+        ];
+        for e in events {
+            assert_eq!(Event::decode(e.encode()), Some(e));
+        }
+        assert_eq!(Event::decode(0), None);
+        assert_eq!(Event::decode(0xff), None);
+    }
+
+    #[test]
+    fn screen_format_roundtrip() {
+        let f = screen::format((8, 16), (8, 8), (8, 0));
+        assert_eq!(screen::red(f), (8, 16));
+        assert_eq!(screen::green(f), (8, 8));
+        assert_eq!(screen::blue(f), (8, 0));
     }
 
     #[test]

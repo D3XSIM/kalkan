@@ -50,7 +50,7 @@ const BANNER: &str = r"
 const LINK_BASE: u64 = 0xffff_ffff_8000_0000;
 
 /// The boot modules the kernel expects — and the only ones it accepts.
-const MODULE_NAMES: [&str; 2] = ["init", "sandbox"];
+const MODULE_NAMES: [&str; 3] = ["init", "sandbox", "desktop"];
 
 /// State carried from the bootloader stack to the kernel stack.
 struct BootState {
@@ -135,11 +135,13 @@ pub(crate) extern "C" fn boot_main() -> ! {
     // The bootloader's mapping of the screen is about to disappear.
     arch::fbcon::suspend();
 
-    let flags = if boot::has_option("shell") {
-        kcore::abi::boot::SHELL
-    } else {
-        0
-    };
+    let mut flags = 0;
+    if boot::has_option("shell") {
+        flags |= kcore::abi::boot::SHELL;
+    }
+    if boot::has_option("desktop") {
+        flags |= kcore::abi::boot::DESKTOP;
+    }
     *BOOT.lock() = Some(BootState {
         flags,
         map,
@@ -163,6 +165,7 @@ fn verified_modules(modules: &boot::Modules) -> Vec<(&'static str, Vec<u8>)> {
     let digests = [
         option_env!("KALKAN_INIT_BLAKE2B"),
         option_env!("KALKAN_SANDBOX_BLAKE2B"),
+        option_env!("KALKAN_DESKTOP_BLAKE2B"),
     ];
     kprintln!("Boot module integrity (BLAKE2b-512):");
     let mut verified = Vec::new();
@@ -225,6 +228,18 @@ extern "C" fn stage2() -> ! {
         Some(_) => kprintln!("[console] framebuffer rejected: it is not a plain device range"),
         None => kprintln!("[console] no usable framebuffer: serial port only"),
     }
+    // What a screen capability hands out: the framebuffer above the console's
+    // strip, if the console draws through the kernel's own mapping of it.
+    let screen = arch::fbcon::user_part()
+        .filter(|_| layout.framebuffer_virt != 0)
+        .map(|part| (layout.framebuffer_phys, part));
+    if let Some((_, part)) = screen {
+        kprintln!(
+            "[console] screen capability: {}x{} pixels; the rows below are the kernel's strip",
+            part.width,
+            part.height
+        );
+    }
     mm::heap::init(layout.heap_base, &mut rng);
     arch::syscall::init(layout.stack_top);
     arch::apic::init(features.x2apic, layout.lapic_virt);
@@ -249,7 +264,7 @@ extern "C" fn stage2() -> ! {
         direct_map: layout.direct_map + layout.kernel_phys,
         stack: layout.stack_top - 8,
     };
-    kernel::init(rng, modules, landmarks, flags);
+    kernel::init(rng, modules, landmarks, flags, screen);
 
     let reclaimed = mm::frame::reclaim_bootloader_memory(&map);
     kprintln!(

@@ -7,4 +7,5 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
     println!("cargo:rerun-if-env-changed=KALKAN_INIT_BLAKE2B");
     println!("cargo:rerun-if-env-changed=KALKAN_SANDBOX_BLAKE2B");
+    println!("cargo:rerun-if-env-changed=KALKAN_DESKTOP_BLAKE2B");
 }

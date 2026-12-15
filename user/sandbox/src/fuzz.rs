@@ -89,11 +89,14 @@ fn argument(rng: &mut Rng, stack: u64) -> u64 {
     }
 }
 
-/// `true` if `slot` holds an endpoint on which this process could block forever
-/// (one it created itself — nobody else will ever send or receive on it).
+/// `true` if `slot` holds an endpoint or a notification on which this process
+/// could block forever (one it created itself — nobody else will ever send,
+/// receive or signal on it).
 fn would_block(slot_nr: u64, own_badge: u64) -> bool {
-    k::cap_info(slot_nr)
-        .is_ok_and(|info| info.obj_type == abi::obj::ENDPOINT && info.badge != own_badge)
+    k::cap_info(slot_nr).is_ok_and(|info| {
+        (info.obj_type == abi::obj::ENDPOINT && info.badge != own_badge)
+            || info.obj_type == abi::obj::NOTIFICATION
+    })
 }
 
 pub fn run(seed: u64) -> ! {
@@ -105,7 +108,7 @@ pub fn run(seed: u64) -> ! {
     let mut successes = 0u32;
 
     for _ in 0..ITERATIONS {
-        let nr = match rng.below(32) {
+        let nr = match rng.below(34) {
             n @ 0..=18 => n,
             // Extra weight on the calls with the most kernel state behind them.
             19 | 20 => abi::sys::CAP_MINT,
@@ -116,6 +119,10 @@ pub fn run(seed: u64) -> ! {
             27 => abi::sys::VSPACE_UNMAP,
             28 => abi::sys::DEBUG_WRITE,
             29 => abi::sys::EP_CALL,
+            30 => abi::sys::NOTIFY_SIGNAL + rng.below(4), // the notification calls
+            // Every call from the kernel statistics on: console input, the
+            // screen and input events among them.
+            31 | 32 => abi::sys::KERNEL_STATS + rng.below(abi::sys::COUNT - abi::sys::KERNEL_STATS),
             _ => rng.next(),
         };
         let mut a = [0u64; 6];
@@ -136,7 +143,7 @@ pub fn run(seed: u64) -> ! {
             abi::sys::THREAD_EXIT => continue,
             // Keep the two capabilities needed to report the result.
             abi::sys::CAP_DELETE if a[0] == slot::ENDPOINT || a[0] == slot::CONSOLE => continue,
-            abi::sys::EP_SEND | abi::sys::EP_CALL | abi::sys::EP_RECV
+            abi::sys::EP_SEND | abi::sys::EP_CALL | abi::sys::EP_RECV | abi::sys::NOTIFY_WAIT
                 if would_block(a[0], own_badge) =>
             {
                 continue;

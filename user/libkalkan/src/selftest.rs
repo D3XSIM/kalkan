@@ -48,10 +48,16 @@ pub const EXIT_OK: u64 = 0x600d;
 pub const EXIT_ESCAPED: u64 = 0xe5ca_9ed0;
 /// Exit code of a probe whose check found a problem (the low bits say which).
 pub const EXIT_CHECK_FAILED: u64 = 0xbad_0000;
-/// Exit code when the CPU lacks the feature under test (reported as N/A).
+/// Exit code when the machine lacks the feature under test — a CPU feature, or
+/// the screen (reported as N/A).
 pub const EXIT_NOT_APPLICABLE: u64 = 0x0a0a;
 /// Exit code used by the "exit without telling anyone" probe.
 pub const EXIT_SILENT: u64 = 0x5117;
+/// Exit code of a [`mode::NOTIFY_WAIT`] process whose wait failed (the low bits
+/// hold the error code). If the wait succeeds, the exit code is the signalled
+/// bits. (Short: the production-kernel scenario takes 8 hex digits for an
+/// address.)
+pub const EXIT_WAIT_FAILED: u64 = 0x7a00;
 
 /// Capability slots in a sandbox's CSpace (granted by the root task).
 ///
@@ -72,7 +78,15 @@ pub mod slot {
     pub const FUZZ_UNTYPED: u64 = 9;
     /// Life-cycle probes only: receive right on an endpoint the supervisor calls.
     pub const SERVER_EP: u64 = 10;
+    /// [`super::mode::NOTIFY_WAIT`] only: wait right on a notification.
+    pub const NOTIFICATION: u64 = 11;
+    /// [`super::mode::WRITE_SCREEN_STRIP`] only: the screen (`READ | WRITE`), if
+    /// the machine has one.
+    pub const SCREEN: u64 = 12;
 }
+
+/// Where the [`mode::WRITE_SCREEN_STRIP`] probe maps the screen.
+pub const SCREEN_VA: u64 = 0x0000_6100_0000_0000;
 
 /// x86 exception vectors.
 pub mod vector {
@@ -154,6 +168,9 @@ pub mod mode {
     pub const WRITE_KERNEL_CODE: u64 = 52;
     pub const WRITE_KERNEL_STACK: u64 = 53;
     pub const WRITE_PHYSMAP: u64 = 54;
+    /// Maps the screen, draws its last pixel, then writes one byte further: into
+    /// the kernel's strip, which must be out of reach.
+    pub const WRITE_SCREEN_STRIP: u64 = 55;
     // Process life cycle.
     /// Calls the supervisor, which abandons the call.
     pub const ABANDONED_CALL: u64 = 60;
@@ -167,6 +184,9 @@ pub mod mode {
     pub const SPIN: u64 = 64;
     /// Blocks in `recv` until it is killed.
     pub const BLOCK: u64 = 65;
+    /// Waits on its notification once and exits with the signalled bits (or
+    /// [`super::EXIT_WAIT_FAILED`] and the error code).
+    pub const NOTIFY_WAIT: u64 = 66;
 }
 
 /// Kernel memory a probe attacks. The supervisor looks the address up with
@@ -201,6 +221,11 @@ pub enum Expect {
     FaultEither(u64, u64),
     /// Killed by this exception, or "not applicable" if the CPU lacks the feature.
     FaultOrNotApplicable(u64),
+    /// Killed by a page fault with exactly the error code `error`, at the first
+    /// address after its screen mapping ([`SCREEN_VA`] plus the size
+    /// `screen_info` reports) — or "not applicable" on a machine without a
+    /// screen.
+    ScreenFault { error: u64 },
     /// Exits voluntarily with this code.
     Exit(u64),
 }
@@ -460,5 +485,15 @@ pub const PROBES: [Probe; ATTACKS] = [
         "exit without notifying anyone",
         EXIT_SILENT,
     ),
+    // --- the screen: a process that may draw it cannot reach the kernel's strip
+    probe(
+        mode::WRITE_SCREEN_STRIP,
+        "write past its screen mapping into the kernel's strip",
+        Expect::ScreenFault {
+            error: pf::WRITE | pf::USER,
+        },
+    ),
+    // --- last, so that the attacks are numbered without a gap: the fuzzer,
+    // which is not one attack but thousands of random system calls
     exits(mode::FUZZ, "system call fuzzer", EXIT_OK),
 ];

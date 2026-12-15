@@ -196,6 +196,9 @@ pub struct Translation {
     pub user: bool,
     pub executable: bool,
     pub global: bool,
+    /// The page has a device memory type (write-through or uncached), like the
+    /// screen: it is not RAM, and the direct map does not cover it.
+    pub device: bool,
 }
 
 /// Translates a virtual address.
@@ -222,6 +225,7 @@ pub fn translate(pml4: u64, vaddr: u64) -> Option<Translation> {
                 user,
                 executable,
                 global: entry & GLOBAL != 0,
+                device: entry & (WRITE_THROUGH | NO_CACHE) != 0,
             });
         }
         current = entry & ADDR_MASK;

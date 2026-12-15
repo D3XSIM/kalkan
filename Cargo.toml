@@ -6,11 +6,13 @@ members = [
     "user/libkalkan",
     "user/init",
     "user/sandbox",
+    "user/desktop",
+    "gui",
     "xtask",
 ]
 # `cargo test` / `cargo clippy` at the workspace root only touch host crates.
 # Freestanding crates are built through `cargo xtask` (see docs/BUILDING.md).
-default-members = ["kcore", "xtask"]
+default-members = ["kcore", "gui", "xtask"]
 exclude = ["fuzz"]
 
 [workspace.package]

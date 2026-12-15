@@ -1,0 +1,21 @@
+The desktop's text is set in bitmaps baked from three fonts. They are not
+Kalkan's own work; they are used under the Apache License, Version 2.0 (a copy
+is in LICENSE-APACHE at the top of this repository), which allows redistributing
+them, changed or not, with this notice:
+
+  Roboto (Regular and Medium), version 2.137
+    Copyright 2011 Google Inc. All Rights Reserved.
+    Licensed under the Apache License, Version 2.0.
+    http://www.apache.org/licenses/LICENSE-2.0
+
+  Roboto Mono (Regular), version 3.000
+    Copyright 2015 The Roboto Mono Project Authors
+    (https://github.com/googlefonts/robotomono)
+    Licensed under the Apache License, Version 2.0.
+    http://www.apache.org/licenses/LICENSE-2.0
+
+The files in this directory (the .cov coverage bitmaps and mod.rs) were made by
+gui/tools/bake_font.py, which rasterises the printable ASCII characters at the
+sizes the desktop uses: the bitmaps are modified versions of the fonts' glyphs
+(a few sizes, hinted by FreeType, no outlines). Roboto is a trademark of Google;
+nothing here is endorsed by Google.

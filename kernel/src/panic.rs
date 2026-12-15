@@ -11,6 +11,8 @@ use crate::{arch, log};
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     arch::disable_interrupts();
+    // No process will run again: the console takes the whole screen back.
+    arch::fbcon::confine(false);
     log::print_force(format_args!(
         "\n\x1b[1;31m!!! KERNEL PANIC !!!\x1b[0m\n{info}\n"
     ));

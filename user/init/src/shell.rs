@@ -1,26 +1,23 @@
 //! The interactive shell of the root task.
 //!
 //! Started after the test suite when the boot configuration asks for it
-//! (`cmdline: shell`). It reads lines from the console — keystrokes, like
-//! everything else, need a capability — and lets the operator start processes
-//! from the verified sandbox image, watch them, attack the kernel with them and
-//! kill them.
+//! (`cmdline: shell`), or when the desktop cannot run or stops. It reads lines
+//! from the console — keystrokes, like everything else, need a capability — and
+//! lets the operator start processes from the verified sandbox image, watch them,
+//! attack the kernel with them and kill them ([`super::jobs`]).
+//!
+//! Between two lines the shell sleeps on a notification that the kernel signals
+//! when a line is ready (`console_notify`): while nobody types and no process
+//! runs, the CPU is halted rather than busy.
 
-use libkalkan::selftest::{self, Target, mode};
+use libkalkan::selftest::{self, mode};
 use libkalkan::{self as k, KernelLayout, abi, abi::slot, println};
 
-use super::{ENDPOINT, Outcome, StatsLine, hello, serve, start_process};
+use super::jobs::{self, JOBS, Jobs};
+use super::{Outcome, StatsLine};
 
-/// Processes the shell can have at the same time.
-const JOBS: usize = 8;
-// Capability slots of the jobs' threads and address spaces.
-const JOB_THREAD: u64 = 210;
-const JOB_VSPACE: u64 = 220;
-/// Badge index of job 0 (probes use the indices below `abi::PROBE_COUNT`).
-const JOB_BADGE: u64 = 1000;
-
-/// What a running job does (for `ps`).
-type Jobs = [Option<&'static str>; JOBS];
+/// The notification the kernel signals when a typed line is ready.
+const INPUT: u64 = 230;
 
 fn help() {
     println!("commands:");
@@ -34,24 +31,9 @@ fn help() {
     println!("  exit          shut down");
 }
 
-/// Creates a process from the sandbox image in job slot `job` and starts it.
-fn launch(job: usize) -> bool {
-    let (thread, vspace) = (JOB_THREAD + job as u64, JOB_VSPACE + job as u64);
-    if let Err(e) = k::process_spawn(slot::IMAGE_SANDBOX, thread, vspace) {
-        println!("cannot create a process: {}", e.name());
-        return false;
-    }
-    if start_process(thread, vspace, JOB_BADGE + job as u64, None, false) {
-        return true;
-    }
-    println!("cannot start the process");
-    let _ = k::thread_kill(thread);
-    let _ = k::cap_delete(thread);
-    false
-}
-
+/// The first free job slot; says so if there is none.
 fn free_slot(jobs: &Jobs) -> Option<usize> {
-    let free = jobs.iter().position(Option::is_none);
+    let free = jobs.free();
     if free.is_none() {
         println!("all {JOBS} job slots are in use: kill one first");
     }
@@ -67,45 +49,23 @@ fn attacks() {
 }
 
 fn attack(arg: &str, layout: Option<KernelLayout>, jobs: &Jobs) {
-    let probe = arg
-        .parse::<usize>()
-        .ok()
-        .and_then(|n| selftest::PROBES.get(n.wrapping_sub(1)))
-        .filter(|p| p.mode != mode::FUZZ);
-    let Some(probe) = probe else {
+    let Some(probe) = arg.parse::<usize>().ok().and_then(jobs::probe) else {
         println!("usage: attack <n>, with a number from \"attacks\"");
         return;
     };
-    let target = match (probe.target, layout) {
-        (Target::None, _) => 0,
-        (_, None) => {
-            println!("this attack needs to know where the kernel is: only a test kernel tells");
-            return;
-        }
-        (Target::Code, Some(l)) => l.text,
-        (Target::Data, Some(l)) => l.data,
-        (Target::Stack, Some(l)) => l.stack,
-        (Target::Heap, Some(l)) => l.heap,
-        (Target::DirectMap, Some(l)) => l.direct_map,
+    let Some(target) = jobs::target(&probe, layout) else {
+        println!("this attack needs to know where the kernel is: only a test kernel tells");
+        return;
     };
     let Some(job) = free_slot(jobs) else {
         return;
     };
     println!("a new process tries to {} ...", probe.name);
-    if !launch(job) {
+    if jobs::launch(job, Some(&probe)).is_err() {
         return;
     }
-    let index = JOB_BADGE + job as u64;
-    let served = serve(
-        selftest::PROBE_CLIENT_BADGE + index,
-        selftest::PROBE_FAULT_BADGE + index,
-        [probe.mode, target, 0, 0],
-        false,
-    );
-    let _ = k::cap_delete(JOB_THREAD + job as u64);
-    match served {
-        Some(served) => println!("result: {}", Outcome(served.end)),
-        None => println!("the process could not be supervised"),
+    if let Some(end) = jobs::supervise(job, &probe, target) {
+        println!("result: {}", Outcome(end));
     }
 }
 
@@ -113,16 +73,8 @@ fn spin(jobs: &mut Jobs) {
     let Some(job) = free_slot(jobs) else {
         return;
     };
-    if !launch(job) {
-        return;
-    }
-    if hello(JOB_BADGE + job as u64, mode::SPIN) {
-        jobs[job] = Some("spin");
+    if jobs::launch(job, None).is_ok() && jobs.spin(job) {
         println!("job {} started: it runs until you kill it", job + 1);
-    } else {
-        println!("the new process did not report in");
-        let _ = k::thread_kill(JOB_THREAD + job as u64);
-        let _ = k::cap_delete(JOB_THREAD + job as u64);
     }
 }
 
@@ -140,30 +92,26 @@ fn ps(jobs: &Jobs) {
         "  init   root task (this shell)  {}",
         state_name(slot::SELF_THREAD)
     );
-    for (job, what) in jobs.iter().enumerate() {
-        if let Some(what) = what {
-            println!(
-                "  job {}  {what:<22}  {}",
-                job + 1,
-                state_name(JOB_THREAD + job as u64)
-            );
-        }
+    for (job, kind) in jobs.iter() {
+        println!(
+            "  job {}  {:<22}  {}",
+            job + 1,
+            kind.name(),
+            state_name(jobs::thread(job))
+        );
     }
 }
 
 fn kill(arg: &str, jobs: &mut Jobs) {
     let job = arg.parse::<usize>().ok().map(|n| n.wrapping_sub(1));
-    let Some(job) = job.filter(|&j| jobs.get(j).is_some_and(Option::is_some)) else {
+    let Some(job) = job.filter(|&j| jobs.get(j).is_some()) else {
         println!("usage: kill <job>, with a job number from \"ps\"");
         return;
     };
-    let thread = JOB_THREAD + job as u64;
-    match k::thread_kill(thread) {
+    match jobs.kill(job) {
         Ok(()) => println!("job {} killed: its memory is back with the kernel", job + 1),
         Err(e) => println!("kill failed: {}", e.name()),
     }
-    let _ = k::cap_delete(thread);
-    jobs[job] = None;
 }
 
 fn caps() {
@@ -181,6 +129,8 @@ fn caps() {
             abi::obj::CONSOLE => "console",
             abi::obj::ENTROPY => "entropy",
             abi::obj::IMAGE => "boot image",
+            abi::obj::NOTIFICATION => "notification",
+            abi::obj::SCREEN => "screen",
             _ => "?",
         };
         count += 1;
@@ -209,19 +159,26 @@ fn mem() {
 /// Runs the shell until the operator leaves it.
 pub fn run(layout: Option<KernelLayout>) {
     // The jobs report to the root task's endpoint; make sure it exists.
-    if k::cap_info(ENDPOINT).map(|info| info.obj_type) != Ok(abi::obj::ENDPOINT)
-        && k::retype(slot::UNTYPED, abi::obj::ENDPOINT, ENDPOINT).is_err()
-    {
+    if jobs::endpoint().is_err() {
         println!("the shell cannot start: no endpoint");
         return;
     }
-    let mut jobs: Jobs = [None; JOBS];
+    // Without a notification (an exhausted budget) the shell polls instead.
+    let input = (k::retype(slot::UNTYPED, abi::obj::NOTIFICATION, INPUT).is_ok()
+        && k::console_notify(slot::CONSOLE, Some(INPUT)).is_ok())
+    .then_some(INPUT);
+    let mut jobs = Jobs::default();
     println!("Kalkan shell: type \"help\" for the commands.");
     loop {
         let line = match k::console_read(slot::CONSOLE) {
             Ok(Some(line)) => line,
             Ok(None) => {
-                k::yield_now();
+                // A line that completes after `console_read` looked leaves its
+                // signal pending, so the wait returns at once: none is missed.
+                match input {
+                    Some(n) if k::notify_wait(n).is_ok() => {}
+                    _ => k::yield_now(),
+                }
                 continue;
             }
             Err(e) => {
@@ -245,10 +202,10 @@ pub fn run(layout: Option<KernelLayout>) {
             _ => println!("unknown command \"{command}\": type \"help\""),
         }
     }
-    for (job, what) in jobs.iter().enumerate() {
-        if what.is_some() {
-            let _ = k::thread_kill(JOB_THREAD + job as u64);
-        }
+    jobs.kill_all();
+    if input.is_some() {
+        let _ = k::console_notify(slot::CONSOLE, None);
+        let _ = k::cap_delete(INPUT);
     }
     println!("shell closed");
 }

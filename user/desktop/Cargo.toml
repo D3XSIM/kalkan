@@ -1,0 +1,21 @@
+[package]
+name = "kalkan-desktop"
+description = "The Kalkan desktop: windows, a taskbar and apps, in an untrusted process."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kalkan-desktop"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+libkalkan = { path = "../libkalkan" }
+gui = { package = "kalkan-gui", path = "../../gui" }
+
+[lints]
+workspace = true

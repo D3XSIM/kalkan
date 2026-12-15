@@ -131,6 +131,7 @@ pub fn spawn(k: &mut Kernel, name: &str, file: &[u8]) -> Result<Spawned, LoadErr
         space,
         owned_frames: owned,
         refs: 1,
+        screen_maps: 0,
     };
     // On error, dropping `vspace` frees every frame and page table allocated so far.
     result?;

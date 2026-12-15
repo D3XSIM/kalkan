@@ -7,6 +7,7 @@
 
 use kcore::abi::{self, Error, sys};
 use kcore::cspace::Capability;
+use kcore::input::Mode;
 use kcore::nospec;
 use kcore::rights::Rights;
 
@@ -119,6 +120,30 @@ impl Kernel {
             sys::KERNEL_LAYOUT => self.sys_kernel_layout(t, cspace, a[0]),
             sys::CONSOLE_READ => self.sys_console_read(t, cspace, a[0]),
             sys::PROCESS_SPAWN => self.sys_process_spawn(cspace, a[0], a[1], a[2]),
+            sys::NOTIFY_SIGNAL => self
+                .notification_cap(cspace, a[0], Rights::WRITE)
+                .map(|(n, badge)| self.notify_signal(n, super::notify::signal_bits(badge))),
+            sys::NOTIFY_WAIT => match self.notification_cap(cspace, a[0], Rights::READ) {
+                Ok((n, _)) => {
+                    self.notify_wait(t, n);
+                    return None; // completion is handled by the notification
+                }
+                Err(e) => Err(e),
+            },
+            sys::NOTIFY_POLL => {
+                self.notification_cap(cspace, a[0], Rights::READ)
+                    .and_then(|(n, _)| {
+                        let bits = self.notify_take(n);
+                        self.threads.get_mut(t).ok_or(Error::Dead)?.ctx.rdi = bits;
+                        Ok(())
+                    })
+            }
+            sys::CONSOLE_NOTIFY => self.sys_console_notify(cspace, a[0], a[1]),
+            sys::SCREEN_INFO => self.sys_screen_info(t, cspace, a[0]),
+            sys::SCREEN_MAP => self.sys_screen_map(cspace, a[0], a[1], a[2]),
+            sys::SCREEN_UNMAP => self.sys_screen_unmap(cspace, a[0]),
+            sys::INPUT_MODE => self.sys_input_mode(cspace, a[0], a[1]),
+            sys::INPUT_READ => self.sys_input_read(t, cspace, a[0]),
             _ => Err(Error::NoSys),
         };
         self.finish_syscall(t, result);
@@ -161,6 +186,20 @@ impl Kernel {
         match cap.object {
             Object::Endpoint(ep) if self.endpoints.contains(ep) => Ok((ep, cap.badge)),
             Object::Endpoint(_) => Err(Error::Dead),
+            _ => Err(Error::WrongType),
+        }
+    }
+
+    fn notification_cap(
+        &self,
+        cs: CSpaceId,
+        slot: u64,
+        need: Rights,
+    ) -> Result<(NotificationId, u64), Error> {
+        let cap = self.caps.lookup(cs, slot, need)?;
+        match cap.object {
+            Object::Notification(n) if self.notifications.contains(n) => Ok((n, cap.badge)),
+            Object::Notification(_) => Err(Error::Dead),
             _ => Err(Error::WrongType),
         }
     }
@@ -229,7 +268,7 @@ impl Kernel {
             self.caps.len() as u64,
             self.threads.len() as u64,
             self.frames.len() as u64,
-            self.endpoints.len() as u64,
+            (self.endpoints.len() + self.notifications.len()) as u64,
         ];
         let th = self.threads.get_mut(t).ok_or(Error::Dead)?;
         [
@@ -310,7 +349,8 @@ impl Kernel {
         Ok(())
     }
 
-    /// Hands the next complete line of console input to the caller, in registers.
+    /// Hands the next complete line of console input to the caller, in
+    /// registers. In event mode there never is one.
     fn sys_console_read(&mut self, t: ThreadId, cs: CSpaceId, slot: u64) -> SysResult {
         if self.caps.lookup(cs, slot, Rights::READ)?.object != Object::Console {
             return Err(Error::WrongType);
@@ -318,7 +358,7 @@ impl Kernel {
         self.poll_input();
         let (bytes, len) = self
             .input
-            .take()
+            .take_line()
             .unwrap_or(([0; kcore::input::MAX_LINE], 0));
         let word = |i: usize| {
             let mut w = [0u8; 8];
@@ -329,6 +369,56 @@ impl Kernel {
         th.ctx.rdi = len as u64;
         [th.ctx.rsi, th.ctx.rdx, th.ctx.r10, th.ctx.r8, th.ctx.r9] =
             [word(0), word(1), word(2), word(3), word(4)];
+        Ok(())
+    }
+
+    /// Binds a notification to console input: it is signalled (with the badge of
+    /// the capability used here) whenever a typed line is ready or input events
+    /// are queued, at once if there is something to read already. `NO_CAP`
+    /// removes the binding.
+    fn sys_console_notify(&mut self, cs: CSpaceId, console: u64, slot: u64) -> SysResult {
+        if self.caps.lookup(cs, console, Rights::READ)?.object != Object::Console {
+            return Err(Error::WrongType);
+        }
+        if slot == abi::NO_CAP {
+            self.input_notify = None;
+            return Ok(());
+        }
+        let (n, badge) = self.notification_cap(cs, slot, Rights::WRITE)?;
+        self.input_notify = Some((n, super::notify::signal_bits(badge)));
+        if self.input.is_ready() {
+            self.signal_input();
+        }
+        Ok(())
+    }
+
+    /// Switches console input between typed lines and events. What has arrived
+    /// is taken in first, so that it is discarded with the rest rather than
+    /// turning up in the new mode.
+    fn sys_input_mode(&mut self, cs: CSpaceId, console: u64, mode: u64) -> SysResult {
+        if self.caps.lookup(cs, console, Rights::READ)?.object != Object::Console {
+            return Err(Error::WrongType);
+        }
+        let mode = Mode::from_abi(mode).ok_or(Error::InvalidArgument)?;
+        self.poll_input();
+        self.input.set_mode(mode);
+        Ok(())
+    }
+
+    /// Hands up to five queued input events to the caller, in registers.
+    fn sys_input_read(&mut self, t: ThreadId, cs: CSpaceId, console: u64) -> SysResult {
+        if self.caps.lookup(cs, console, Rights::READ)?.object != Object::Console {
+            return Err(Error::WrongType);
+        }
+        if self.input.mode() != Mode::Events {
+            return Err(Error::InvalidState);
+        }
+        self.poll_input();
+        let mut events = [0; 5];
+        let count = self.input.read_events(&mut events).unwrap_or(0);
+        let th = self.threads.get_mut(t).ok_or(Error::Dead)?;
+        th.ctx.rdi = count as u64;
+        [th.ctx.rsi, th.ctx.rdx, th.ctx.r10, th.ctx.r8, th.ctx.r9] = events;
         Ok(())
     }
 
@@ -354,13 +444,19 @@ impl Kernel {
         if !self.caps.is_free(cs, thread_dst)? || !self.caps.is_free(cs, vspace_dst)? {
             return Err(Error::SlotOccupied);
         }
-        let name = alloc::format!("job{:02}", self.spawned % 100);
         // The image is lent to the loader and put back afterwards.
         let (image, bytes) = self
             .images
             .get_mut(index)
             .map(|(image, bytes)| (*image, core::mem::take(bytes)))
             .ok_or(Error::Dead)?;
+        // Instances of the untrusted sandbox are numbered jobs; other programs
+        // carry the name of their image, so their output is easy to attribute.
+        let name = if image == "sandbox" {
+            alloc::format!("job{:02}", self.spawned % 100)
+        } else {
+            alloc::string::String::from(image)
+        };
         let loaded = super::loader::spawn(self, &name, &bytes);
         if let Some(slot) = self.images.get_mut(index) {
             slot.1 = bytes;
@@ -404,6 +500,7 @@ impl Kernel {
         let cost = match obj_type {
             abi::obj::FRAME => abi::cost::FRAME,
             abi::obj::ENDPOINT => abi::cost::ENDPOINT,
+            abi::obj::NOTIFICATION => abi::cost::NOTIFICATION,
             _ => return Err(Error::InvalidArgument),
         };
         let untyped = self.untypeds.get_mut(ut).ok_or(Error::Dead)?;
@@ -431,6 +528,19 @@ impl Kernel {
                         })
                 })
                 .map(|id| (Object::Frame { id, mapped: None }, Rights::ALL)),
+            abi::obj::NOTIFICATION => self
+                .notifications
+                .insert(Notification {
+                    charge,
+                    ..Notification::default()
+                })
+                .map_err(|_| Error::OutOfMemory)
+                .map(|id| {
+                    (
+                        Object::Notification(id),
+                        Rights::READ.union(Rights::WRITE).union(Rights::GRANT),
+                    )
+                }),
             _ => self
                 .endpoints
                 .insert(Endpoint {

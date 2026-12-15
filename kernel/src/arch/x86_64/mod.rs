@@ -19,8 +19,9 @@ use core::cell::UnsafeCell;
 
 /// Interior-mutable static for CPU structures (GDT, TSS, IDT, per-CPU data).
 ///
-/// Kalkan runs on a single CPU and the kernel never takes interrupts while in
-/// kernel mode, so these structures are only ever touched from one context at a
+/// Kalkan runs on a single CPU and the kernel takes interrupts in kernel mode
+/// only while it idles, where the handler acknowledges the interrupt and touches
+/// none of these structures, so they are only ever touched from one context at a
 /// time. All accesses go through raw pointers inside `arch`.
 #[repr(transparent)]
 pub(crate) struct Racy<T>(UnsafeCell<T>);

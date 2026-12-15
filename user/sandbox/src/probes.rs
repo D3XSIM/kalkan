@@ -72,6 +72,29 @@ unsafe fn call(addr: u64) {
     f();
 }
 
+/// Maps the screen, draws its last pixel, then writes one byte further: the
+/// first byte of the kernel's strip, which no mapping may reach. That write must
+/// fault on a page that is not mapped at all. Without a screen there is nothing
+/// to attack.
+fn write_screen_strip() -> u64 {
+    let (screen, vspace) = (selftest::slot::SCREEN, selftest::slot::VSPACE);
+    let Ok(info) = k::screen_info(screen) else {
+        return selftest::EXIT_NOT_APPLICABLE;
+    };
+    if let Err(e) = k::screen_map(screen, vspace, selftest::SCREEN_VA) {
+        return selftest::EXIT_CHECK_FAILED | e as u64;
+    }
+    let end = selftest::SCREEN_VA + info.bytes;
+    // SAFETY: the screen is mapped read-write at `SCREEN_VA` for `info.bytes`
+    // bytes, so the first write draws its last pixel. The second one is the
+    // attack: it is expected to fault.
+    unsafe {
+        write_volatile((end - 4) as *mut u32, 0x00ff_ffff);
+        write_volatile(black_box(end) as *mut u8, 0xff);
+    }
+    selftest::EXIT_ESCAPED
+}
+
 /// Runs the probe for `mode`; `target` is the kernel address to attack, if any.
 /// Only returns if the attack was not stopped.
 #[allow(clippy::too_many_lines)]
@@ -498,6 +521,11 @@ pub fn run(mode: u64, argument: u64) -> ! {
             let _ = k::recv(selftest::slot::SERVER_EP, None);
             selftest::EXIT_ESCAPED
         }
+        mode::NOTIFY_WAIT => match k::notify_wait(selftest::slot::NOTIFICATION) {
+            Ok(bits) => bits,
+            Err(e) => selftest::EXIT_WAIT_FAILED | e as u64,
+        },
+        mode::WRITE_SCREEN_STRIP => write_screen_strip(),
         _ => attack(mode, argument).unwrap_or(selftest::EXIT_ESCAPED),
     };
     k::thread_exit(code)

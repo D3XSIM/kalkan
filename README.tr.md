@@ -23,8 +23,8 @@ sandbox'tan kaçmaya çalıştığı saldırgan bir test paketiyle gelir.
 </p>
 
 <p align="center">
-  <img src="docs/assets/screen.png" width="720" alt="Kalkan'ın kendi ekran konsolu: 154 güvenlik testinin hepsi geçti, sistem temiz kapandı">
-  <br><sub>Kalkan'ın kendi ekran konsolu, kendi yazı tipiyle (<code>cargo xtask run --window</code>).</sub>
+  <img src="docs/assets/desktop.png" width="720" alt="Kalkan'ın masaüstü: süreçleri listeleyen ve çekirdek verisine saldırı başlatan bir Terminal penceresi; çekirdek saldırıyı sayfa hatasıyla durdurdu; durum kapsülünde 219 güvenlik testinden 219'u geçti yazıyor; en alttaki çekirdek şeridinde çekirdeğin kendi raporu">
+  <br><sub>Masaüstü (<code>cargo xtask run --window</code>): beş yetkiye sahip, güvenilmeyen bir süreç. En alttaki şerit çekirdeğindir — oraya hiçbir süreç çizemez.</sub>
 </p>
 
 <p align="center">
@@ -52,9 +52,15 @@ karşı koymasını izlersin: toplam 154 güvenlik testi. Paketteki çekirdek bi
 `cargo xtask dist`.
 
 Testler bitince Kalkan'ın kabuğu seni bekler: `help` komutları listeler, `attacks`
-53 saldırıyı gösterir, `attack 1` ilkini deneyen yeni bir süreç başlatır; `spin`,
+54 saldırıyı gösterir, `attack 1` ilkini deneyen yeni bir süreç başlatır; `spin`,
 `ps` ve `kill 1` bir süreci başlatır, listeler ve öldürür; `caps` kök görevin
 elindeki bütün yetkileri gösterir; `exit` sistemi kapatır.
+
+Kaynaktan derlenince `cargo xtask run --window` bunun yerine Kalkan'ın
+**masaüstünü** açar: pencereler, yüzen bir cam dock ve başlat menüsü, aynı komutları
+bilen bir Terminal, bir Görev Yöneticisi ve saldırıların her birini tek tıkla
+çalıştırıp çekirdeğin onu nasıl durdurduğunu gösteren bir Güvenlik Merkezi
+([docs/DESKTOP.md](docs/DESKTOP.md)).
 
 **Gerçek bilgisayarda:** sürüm sayfasındaki `kalkan-v0.3.0-usb.img` dosyasını
 [Rufus](https://rufus.ie) ya da [balenaEtcher](https://etcher.balena.io) ile bir
@@ -108,19 +114,28 @@ Yapabileceğin en değerli katkı, bağımsız bir insan incelemesidir.
   sabitlenmiş önyükleyici. Önyükleyici çekirdeği ve modülleri doğrular; çekirdek
   modülleri içine gömülü özetlerle **bir kez daha** doğrular. Kurcalama CI'da test
   edilir.
-- ⚔️ **Saldırgan test paketi** — 154 açılış zamanı güvenlik kontrolü: 70 kaçış
+- ⚔️ **Saldırgan test paketi** — 219 açılış zamanı güvenlik kontrolü: 85 kaçış
   denemesi yapan bir sandbox, her biri tek bir donanım düzeyi saldırı deneyen
   **54 sonda süreci** (çekirdeğin kodu, verisi, yığını, heap'i ve fiziksel bellek
   haritası — **gerçek, rastgele adreslerinde** —, W^X, ayrıcalıklı komutlar, ring
-  0'a dönüş, düşmanca yığın/bayraklar...), **6 süreç yaşam döngüsü testi** ve bir
-  **sistem çağrısı fuzzer'ı**. Üç farklı bellek boyutunda ve iki APIC kipinde
-  (x2APIC/xAPIC), ayrıca üretim çekirdeği, "korumasız işlemcide açılmama" ve
-  önyükleme kurcalama senaryolarıyla çalışır.
+  0'a dönüş, düşmanca yığın/bayraklar, ekranın ötesine, çekirdeğin şeridine
+  yazma...), **6 süreç yaşam döngüsü testi**, süreçler arası bildirim
+  (notification) testleri ve bir **sistem çağrısı fuzzer'ı**. Üç farklı bellek
+  boyutunda, ekranlı ve ekransız, iki APIC kipinde (x2APIC/xAPIC), ayrıca üretim
+  çekirdeği, "korumasız işlemcide açılmama", önyükleme kurcalama ve fare ile
+  klavyeyle sürülen masaüstü senaryolarıyla çalışır.
+- 🖥️ **Beş yetkiyle yaşayan bir masaüstü** — Windows benzeri bir masaüstü
+  (pencereler, cam dock, başlat menüsü, Terminal, Görev Yöneticisi ve
+  istendiğinde çekirdeğe saldıran bir Güvenlik Merkezi) **güvenilmeyen** bir süreç
+  olarak çalışır: çekirdeğin şeridinin üstüne çizebilir, klavyeyi ve fareyi
+  okuyabilir; gerisini kök görevden istemek zorundadır. Ekranın en altındaki
+  şerit yalnızca çekirdeğe aittir; hiçbir eşleme oraya ulaşamaz, bu yüzden orada
+  yazanlar taklit edilemez.
 - 🔍 **Çekirdek kendini denetler** — Yerleşik denetçi tüm referans sayaçlarını,
   eşleme sayaçlarını, bütçeleri, kuyrukları, yanıt borçlarını ve sayfa tablosu
   girdilerini sıfırdan yeniden hesaplar; kullanıcı sayfa tablolarını da tek tek
   gezip her sayfanın hesabını sorar. Test derlemelerinde **her** tuzaktan (trap)
-  sonra çalışır: açılış başına yaklaşık 45.000 kez.
+  sonra çalışır: açılış başına yaklaşık 50.000 kez.
 - 🧰 **Test çekirdeği ayrı** — Sonda süreçleri, tanı amaçlı sistem çağrıları ve
   günlükte adres gösterimi yalnızca `selftest` özelliğiyle derlenen test
   çekirdeklerinde vardır. Normal çekirdek hiçbir adresi günlüğe yazmaz (`<hidden>`);
@@ -140,12 +155,12 @@ rustup set default-host x86_64-pc-windows-gnu   # Visual Studio yoksa
 ```
 
 ```sh
-cargo xtask run             # bir test çekirdeği derle ve QEMU'da aç
-cargo xtask test            # tüm güvenlik senaryoları (CI'ın çalıştırdığı, ~2,5 dk)
+cargo xtask run             # bir test çekirdeği derle ve QEMU'da aç (--window: masaüstü)
+cargo xtask test            # tüm güvenlik senaryoları (CI'ın çalıştırdığı, ~4 dk)
 cargo xtask test --quick    # paket + bir kurcalama testi (~1 dk)
 cargo xtask build           # normal çekirdek (test olanakları olmadan)
 cargo xtask dist            # sürüm sayfasındaki demo paketi
-cargo test -p kalkan-core   # politika çekirdeğinin birim/özellik testleri
+cargo test -p kalkan-core -p kalkan-gui   # bilgisayarda testler: politika çekirdeği, pencere sistemi
 ```
 
 Linux: `sudo apt install qemu-system-x86 ovmf` · macOS: `brew install qemu`.
