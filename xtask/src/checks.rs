@@ -15,11 +15,13 @@ use std::path::{Path, PathBuf};
 use crate::{Result, root, step};
 
 /// The only packages allowed to appear in `Cargo.lock`.
-const WORKSPACE_PACKAGES: [&str; 6] = [
+const WORKSPACE_PACKAGES: [&str; 8] = [
     "kalkan-core",
     "kalkan-kernel",
     "kalkan-init",
     "kalkan-sandbox",
+    "kalkan-desktop",
+    "kalkan-gui",
     "libkalkan",
     "xtask",
 ];

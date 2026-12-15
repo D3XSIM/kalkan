@@ -10,11 +10,19 @@
 //! (system call, interrupt, exception) is handled to completion with interrupts
 //! disabled, under one lock, and ends by selecting the thread to resume. Blocking
 //! operations never block *in the kernel*; they only change thread states.
+//!
+//! When no thread can run but one waits for something a device can bring about
+//! (input, through a notification bound to the console), the kernel
+//! *idles*: it halts the CPU until the next interrupt, holding no lock and with
+//! no thread current, then looks at the devices again. If nothing outside can
+//! ever wake a thread, the system is deadlocked and shuts down instead.
 
 mod audit;
 mod ipc;
 pub mod loader;
+mod notify;
 pub mod object;
+mod screen;
 mod syscall;
 
 use alloc::boxed::Box;
@@ -45,6 +53,9 @@ pub mod limits {
     /// Room for every endpoint the root budget can pay for: holders of budgets
     /// cannot exhaust the endpoint table for each other.
     pub const MAX_ENDPOINTS: usize = (ROOT_UNTYPED_BYTES / kcore::abi::cost::ENDPOINT) as usize;
+    /// Likewise for notifications.
+    pub const MAX_NOTIFICATIONS: usize =
+        (ROOT_UNTYPED_BYTES / kcore::abi::cost::NOTIFICATION) as usize;
     pub const MAX_VSPACES: usize = 64;
     pub const MAX_FRAMES: usize = 8192;
     pub const MAX_UNTYPED: usize = 16;
@@ -62,6 +73,8 @@ pub struct Stats {
     pub context_switches: u64,
     pub ipc_messages: u64,
     pub audits: u64,
+    /// Times the CPU was woken from idle.
+    pub idle_wakeups: u64,
 }
 
 /// Addresses of live kernel memory. A test kernel hands them to the self-test
@@ -82,6 +95,8 @@ pub struct Landmarks {
 /// What to do after handling a trap.
 enum Next {
     Resume,
+    /// No thread can run, but a device can wake one: halt until an interrupt.
+    Idle,
     Shutdown(bool),
 }
 
@@ -90,9 +105,12 @@ pub struct Kernel {
     pub(crate) caps: CapDb<Object>,
     pub(crate) threads: Arena<Thread>,
     pub(crate) endpoints: Arena<Endpoint>,
+    pub(crate) notifications: Arena<Notification>,
     pub(crate) vspaces: Arena<VSpace>,
     pub(crate) frames: Arena<Frame>,
     pub(crate) untypeds: Arena<Untyped>,
+    /// The screen, if the machine has one the kernel can hand out.
+    pub(crate) screen: Option<Screen>,
     run_queue: VecDeque<ThreadId>,
     current: Option<ThreadId>,
     root: Option<ThreadId>,
@@ -104,8 +122,13 @@ pub struct Kernel {
     pub(crate) images: Vec<(&'static str, Vec<u8>)>,
     /// Number of processes created by `process_spawn` (for their names).
     pub(crate) spawned: u64,
-    /// The line being typed on the console.
-    pub(crate) input: kcore::input::Line,
+    /// The console's input: the line being typed, or the queued input events.
+    pub(crate) input: kcore::input::Input,
+    /// The notification signalled (with these bits) when a typed line is ready
+    /// or input events are queued (`console_notify`). A weak reference: if the
+    /// notification is destroyed, its id no longer resolves and the binding has
+    /// no effect.
+    pub(crate) input_notify: Option<(NotificationId, u64)>,
     /// Self-test only: kernel addresses and a live heap object to aim at.
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub(crate) landmarks: Landmarks,
@@ -121,9 +144,11 @@ impl Kernel {
             caps: CapDb::new(limits::MAX_CAPS, limits::MAX_CSPACES),
             threads: Arena::with_limit(limits::MAX_THREADS),
             endpoints: Arena::with_limit(limits::MAX_ENDPOINTS),
+            notifications: Arena::with_limit(limits::MAX_NOTIFICATIONS),
             vspaces: Arena::with_limit(limits::MAX_VSPACES),
             frames: Arena::with_limit(limits::MAX_FRAMES),
             untypeds: Arena::with_limit(limits::MAX_UNTYPED),
+            screen: None,
             run_queue: VecDeque::new(),
             current: None,
             root: None,
@@ -132,7 +157,8 @@ impl Kernel {
             stats: Stats::default(),
             images: Vec::new(),
             spawned: 0,
-            input: kcore::input::Line::new(),
+            input: kcore::input::Input::new(),
+            input_notify: None,
             landmarks: Landmarks::default(),
             heap_canary: None,
         }
@@ -163,7 +189,16 @@ impl Kernel {
                     e.refs += 1;
                 }
             }
-            Object::Thread(_) | Object::Console | Object::Entropy | Object::Image(_) => {}
+            Object::Notification(id) => {
+                if let Some(n) = self.notifications.get_mut(id) {
+                    n.refs += 1;
+                }
+            }
+            Object::Thread(_)
+            | Object::Console
+            | Object::Entropy
+            | Object::Image(_)
+            | Object::Screen { .. } => {}
         }
     }
 
@@ -202,7 +237,19 @@ impl Kernel {
                     }
                 }
             }
-            Object::Thread(_) | Object::Console | Object::Entropy | Object::Image(_) => {}
+            Object::Notification(id) => {
+                if let Some(n) = self.notifications.get_mut(id) {
+                    n.refs -= 1;
+                    if n.refs == 0 {
+                        self.destroy_notification(id);
+                    }
+                }
+            }
+            Object::Thread(_)
+            | Object::Console
+            | Object::Entropy
+            | Object::Image(_)
+            | Object::Screen { .. } => {}
         }
     }
 
@@ -219,9 +266,12 @@ impl Kernel {
     fn release_vspace(&mut self, id: VSpaceId) {
         if let Some(v) = self.vspaces.get_mut(id) {
             v.refs -= 1;
-            if v.refs == 0 {
-                // Dropping the VSpace frees its frames and page tables.
-                self.vspaces.remove(id);
+            // Dropping the VSpace frees its frames and page tables, and with the
+            // tables any screen mappings in it.
+            if v.refs == 0
+                && let Some(v) = self.vspaces.remove(id)
+            {
+                self.screen_space_gone(v.screen_maps);
             }
         }
     }
@@ -287,12 +337,13 @@ impl Kernel {
 
     /// Bookkeeping for a capability that was deleted or revoked.
     pub(crate) fn on_cap_removed(&mut self, cap: Capability<Object>) {
-        if let Object::Frame {
-            id,
-            mapped: Some(m),
-        } = cap.object
-        {
-            self.unmap_frame(id, m);
+        match cap.object {
+            Object::Frame {
+                id,
+                mapped: Some(m),
+            } => self.unmap_frame(id, m),
+            Object::Screen { mapped: Some(m) } => self.unmap_screen(m),
+            _ => {}
         }
         self.release(cap.object);
     }
@@ -361,12 +412,20 @@ impl Kernel {
         let Some(th) = self.threads.remove(t) else {
             return;
         };
-        // Unlink from any endpoint queue it may still be in.
-        if let ThreadState::BlockedSend(ep) | ThreadState::BlockedRecv(ep) = th.state
-            && let Some(e) = self.endpoints.get_mut(ep)
-        {
-            e.senders.retain(|x| *x != t);
-            e.receivers.retain(|x| *x != t);
+        // Unlink from any queue it may still be in.
+        match th.state {
+            ThreadState::BlockedSend(ep) | ThreadState::BlockedRecv(ep) => {
+                if let Some(e) = self.endpoints.get_mut(ep) {
+                    e.senders.retain(|x| *x != t);
+                    e.receivers.retain(|x| *x != t);
+                }
+            }
+            ThreadState::BlockedNotify(n) => {
+                if let Some(n) = self.notifications.get_mut(n) {
+                    n.waiters.retain(|x| *x != t);
+                }
+            }
+            _ => {}
         }
         if let Some((ep, _)) = th.fault_ep {
             self.drop_handler(ep);
@@ -403,20 +462,40 @@ impl Kernel {
         }
     }
 
-    /// Takes what has been typed on the keyboard or the serial line into the
-    /// current input line, echoing it. Input after a complete line is dropped
-    /// until a process has taken that line (`console_read`).
+    /// Takes what has arrived from the keyboard, the mouse and the serial line.
+    /// In line mode it goes into the current input line, echoed; input after a
+    /// complete line is dropped until a process has taken that line
+    /// (`console_read`). In event mode it becomes input events, queued for
+    /// `input_read` and not echoed.
     pub(crate) fn poll_input(&mut self) {
-        use kcore::input::Echo;
-        let line = &mut self.input;
-        arch::input::poll(|byte| match line.input(byte) {
-            Echo::None => {}
+        use kcore::input::{Action, Echo};
+        let input = &mut self.input;
+        let mut ready = false;
+        arch::input::poll(|source, byte| match input.feed(source, byte) {
+            Action::None | Action::Echo(Echo::None) => {}
+            Action::Event => ready = true,
             // A typed line is marked, so that it cannot be mistaken for output.
-            Echo::First(c) => crate::kprint!("> {}", c as char),
-            Echo::Char(c) => crate::kprint!("{}", c as char),
-            Echo::Erase => crate::kprint!("\x08 \x08"),
-            Echo::Done => crate::kprint!("\n"),
+            Action::Echo(Echo::First(c)) => crate::kprint!("> {}", c as char),
+            Action::Echo(Echo::Char(c)) => crate::kprint!("{}", c as char),
+            Action::Echo(Echo::Erase) => crate::kprint!("\x08 \x08"),
+            Action::Echo(Echo::Done) => {
+                ready = true;
+                crate::kprint!("\n");
+            }
+            // Everything typed was erased: nothing to read, but the marked
+            // line on the screen ends.
+            Action::Echo(Echo::Abandoned) => crate::kprint!("\n"),
         });
+        if ready {
+            self.signal_input();
+        }
+    }
+
+    /// Tells the reader bound with `console_notify` that input is ready.
+    pub(crate) fn signal_input(&mut self) {
+        if let Some((n, bits)) = self.input_notify {
+            self.notify_signal(n, bits);
+        }
     }
 
     fn name(&self, t: ThreadId) -> &str {
@@ -534,6 +613,10 @@ impl Kernel {
         };
         self.need_resched = false;
         let Some(next) = next else {
+            if self.device_can_wake() {
+                self.current = None;
+                return Next::Idle;
+            }
             kprintln!("[kernel] no runnable threads left (deadlock)");
             return Next::Shutdown(false);
         };
@@ -549,6 +632,32 @@ impl Kernel {
         Next::Resume
     }
 
+    /// `true` if a thread waits for something a device can bring about: input,
+    /// signalled through the notification bound to the console.
+    fn device_can_wake(&self) -> bool {
+        self.input_notify.is_some_and(|(n, _)| {
+            self.notifications
+                .get(n)
+                .is_some_and(|n| !n.waiters.is_empty())
+        })
+    }
+
+    /// Called after every interrupt that ended an idle period: looks at the
+    /// devices and resumes a thread if one has become runnable.
+    fn wake_from_idle(&mut self, frame: &mut TrapFrame) -> Next {
+        self.stats.idle_wakeups += 1;
+        self.poll_input();
+        let next = self.dispatch(frame);
+        #[cfg(feature = "audit")]
+        if matches!(next, Next::Resume) {
+            self.stats.audits += 1;
+            if let Err(e) = self.audit(true) {
+                panic!("kernel audit failed: {e}");
+            }
+        }
+        next
+    }
+
     /// Prints the final statistics and audits the object graph one last time.
     /// Returns `false` if the audit found an inconsistency.
     fn print_stats(&self) -> bool {
@@ -556,13 +665,14 @@ impl Kernel {
         let (free, total) = mm::frame::stats();
         kprintln!(
             "[kernel] stats: {} syscalls ({} denied), {} IPC messages, {} faults contained, \
-             {} preemptions, {} context switches, {} kernel-mode debug traps",
+             {} preemptions, {} context switches, {} idle wake-ups, {} kernel-mode debug traps",
             s.syscalls,
             s.denied,
             s.ipc_messages,
             s.faults,
             s.preemptions,
             s.context_switches,
+            s.idle_wakeups,
             arch::entry::kernel_debug_traps()
         );
         kprintln!(
@@ -576,11 +686,12 @@ impl Kernel {
             Ok(c) => {
                 kprintln!(
                     "[kernel] audit: object graph consistent ({} capabilities, {} threads, \
-                     {} endpoints, {} frames, {} mappings, {} page tables, {} address spaces); \
-                     {} audits passed, {} with a full page-table walk",
+                     {} endpoints, {} notifications, {} frames, {} mappings, {} page tables, \
+                     {} address spaces); {} audits passed, {} with a full page-table walk",
                     c.capabilities,
                     c.threads,
                     c.endpoints,
+                    c.notifications,
                     c.frames,
                     c.mappings,
                     c.page_tables,
@@ -600,15 +711,27 @@ impl Kernel {
 
 /// Entry point for every trap from user mode (called by `arch::entry`).
 pub fn user_trap(frame: &mut TrapFrame) {
-    let next = {
+    let finish = |k: &mut Kernel, next: Next| match next {
+        Next::Shutdown(ok) => Next::Shutdown(k.print_stats() && ok),
+        next => next,
+    };
+    let mut next = {
         let mut guard = KERNEL.lock();
         let k = guard.as_mut().expect("kernel not initialised");
-        match k.handle_trap(frame) {
-            Next::Shutdown(ok) => Next::Shutdown(k.print_stats() && ok),
-            next => next,
-        }
+        let next = k.handle_trap(frame);
+        finish(k, next)
     };
+    // Idle: no lock is held and no thread is current while the CPU waits.
+    while let Next::Idle = next {
+        arch::entry::idle();
+        let mut guard = KERNEL.lock();
+        let k = guard.as_mut().expect("kernel not initialised");
+        let woken = k.wake_from_idle(frame);
+        next = finish(k, woken);
+    }
     if let Next::Shutdown(success) = next {
+        // No process runs again: the console takes the whole screen back.
+        arch::fbcon::confine(false);
         if success {
             kprintln!("[kernel] system shut down cleanly");
         } else {
@@ -622,18 +745,42 @@ pub fn user_trap(frame: &mut TrapFrame) {
 }
 
 /// Boot-time construction of the initial processes.
+///
+/// `screen` is the physical address of the framebuffer and the part of it a
+/// screen capability hands out, if the console runs on the kernel's own mapping
+/// of it.
 pub fn init(
     rng: ChaChaRng,
     modules: Vec<(&'static str, Vec<u8>)>,
     landmarks: Landmarks,
     flags: u64,
+    screen: Option<(u64, arch::fbcon::UserPart)>,
 ) {
     let mut k = Kernel::new(rng);
+    k.screen = screen.map(|(phys, part)| Screen {
+        phys,
+        width: part.width,
+        height: part.height,
+        pitch: part.pitch,
+        format: part.format,
+        bytes: part.bytes,
+        span: part.span,
+        mappings: 0,
+    });
     if cfg!(feature = "selftest") {
         k.landmarks = landmarks;
         // A live heap object for the "read kernel heap memory" attack.
         k.heap_canary = Some(Box::new([0x6b61_6c6b_616e_6361; 4]));
     }
+    // The mouse reports from now on; in line mode its reports are dropped.
+    kprintln!(
+        "[input] {}",
+        match arch::input::init() {
+            arch::input::Ps2::Mouse => "PS/2 keyboard and mouse (polled)",
+            arch::input::Ps2::NoMouse => "PS/2 keyboard (polled); no mouse answered",
+            arch::input::Ps2::Absent => "no PS/2 controller: serial input only",
+        }
+    );
     let image = |name: &str| {
         modules
             .iter()
@@ -721,6 +868,13 @@ pub fn init(
             Rights::EXEC.union(Rights::GRANT),
         ));
     }
+    if k.screen.is_some() {
+        initial.push((
+            abi::slot::SCREEN,
+            Object::Screen { mapped: None },
+            Rights::READ.union(Rights::WRITE).union(Rights::GRANT),
+        ));
+    }
     for (i, p) in probes.iter().enumerate() {
         let i = i as u64;
         initial.push((
@@ -779,7 +933,7 @@ pub fn run(kernel_stack_top: u64) -> ! {
         let mut guard = KERNEL.lock();
         let k = guard.as_mut().expect("kernel not initialised");
         let mut frame = TrapFrame::default();
-        if let Next::Shutdown(_) = k.dispatch(&mut frame) {
+        if !matches!(k.dispatch(&mut frame), Next::Resume) {
             panic!("nothing to run");
         }
         frame

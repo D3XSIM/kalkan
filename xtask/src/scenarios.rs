@@ -13,16 +13,24 @@
 //!    refuse to boot.
 //! 5. **Boot chain tampering**: modified, swapped, added or missing boot modules
 //!    and a modified kernel must never reach user space.
+//! 6. **Interactive use**: the shell, typed on the serial line and on the PS/2
+//!    keyboard, and the desktop, driven with keyboard and mouse ([`desktop`]).
+//!    Keys, mouse and screenshots go through QEMU's control channel (QMP).
+
+mod desktop;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::qemu::{self, Boot, Machine};
+use crate::qemu::{self, Boot, Machine, Session, TYPING_PAUSE};
 use crate::{Result, read, step, target_dir, write};
 
 const SUITE_TIMEOUT: Duration = Duration::from_secs(600);
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the shell or the desktop may take to answer one action (the test
+/// kernel audits itself after every trap, and QEMU emulates the CPU).
+const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Facts extracted from the log of a successful suite run.
 #[derive(Debug)]
@@ -42,7 +50,7 @@ fn fact(boot: &Boot, marker: &str) -> Result<String> {
 
 /// Lines printed by user processes (the kernel prefixes them with the name).
 fn from_user(line: &str) -> bool {
-    ["[init]", "[sandbox]", "[probe", "[job"]
+    ["[init]", "[sandbox]", "[probe", "[job", "[desktop]"]
         .iter()
         .any(|prefix| line.starts_with(prefix))
 }
@@ -123,6 +131,18 @@ fn suite(esp: &Path, machine: &Machine<'_>, log: &str, echo: bool, apic: &str) -
             "[PASS] Framebuffer console mapping"
         } else {
             "[console] no usable framebuffer: serial port only"
+        },
+        // A kernel that failed to hand out the screen must not pass as a
+        // machine without one.
+        if machine.graphics {
+            "[console] screen capability: "
+        } else {
+            "[PASS] no screen capability without a framebuffer"
+        },
+        if machine.graphics {
+            "[PASS] screen geometry"
+        } else {
+            "[N/A] drawing on the screen"
         },
     ] {
         if !boot.has(required) {
@@ -243,10 +263,7 @@ fn production_kernel(esp: &Path) -> Result<()> {
 /// lets one attack the kernel, kills another, and shuts down on request.
 fn shell(esp: &Path) -> Result<()> {
     step("interactive shell (typed over the serial line)");
-    let dir = variant(esp, "shell", |_, conf| {
-        conf.push("    cmdline: shell".into());
-        Ok(())
-    })?;
+    let dir = with_cmdline(esp, "shell", "shell")?;
     let script = [
         ("Kalkan shell: type", "help\n"),
         ("exit          shut down", "ps\n"),
@@ -257,7 +274,11 @@ fn shell(esp: &Path) -> Result<()> {
         ("job 1 killed", "caps\n"),
         ("capabilities: everything the root task can do", "mem\n"),
         ("memory budget:", "frobnicate\n"),
-        ("unknown command \"frobnicate\"", "exit\n"),
+        ("unknown command \"frobnicate\"", "attack 54\n"),
+        // The attack on the kernel's strip gets a screen from the shell too: it
+        // maps it at `selftest::SCREEN_VA` and dies writing the first byte past
+        // its mapping (not "not applicable").
+        ("result: killed: page fault at 0x6100", "exit\n"),
     ];
     let log = "kalkan-shell.log";
     let (boot, done) = qemu::boot_scripted(&dir, &Machine::default(), log, SUITE_TIMEOUT, &script)?;
@@ -275,6 +296,7 @@ fn shell(esp: &Path) -> Result<()> {
         "> attack 1",
         "process 'job00' created from image 'sandbox'",
         "a new process tries to read kernel code",
+        "a new process tries to write past its screen mapping into the kernel's strip",
         "[kernel] thread 'job00' killed",
         "boot image",
         "[init] shell closed",
@@ -283,8 +305,17 @@ fn shell(esp: &Path) -> Result<()> {
             problems.push(format!("missing log line: {required}"));
         }
     }
+    // While the shell waited for a line, the kernel must have halted the CPU
+    // instead of spinning (the shell sleeps on a notification bound to the
+    // console).
+    if !boot.has(" idle wake-ups") || boot.has(" 0 idle wake-ups") {
+        problems.push("the kernel never idled while the shell waited for input".into());
+    }
     if problems.is_empty() {
-        println!("    PASSED: {done} commands typed, answered and echoed; clean shutdown");
+        println!(
+            "    PASSED: {done} commands typed, answered and echoed; the CPU idled between \
+             them; clean shutdown"
+        );
         Ok(())
     } else {
         Err(format!(
@@ -292,6 +323,54 @@ fn shell(esp: &Path) -> Result<()> {
             problems.join("; ")
         ))
     }
+}
+
+/// The shell once more, typed on the PS/2 keyboard this time (keys pressed
+/// through QMP), and a screenshot of the kernel's screen console. This covers
+/// the kernel's keyboard path, and the machinery the desktop scenario relies
+/// on, without the desktop.
+fn keyboard(esp: &Path) -> Result<()> {
+    step("keyboard input through the PS/2 controller (keys pressed through QMP), screenshot");
+    let dir = with_cmdline(esp, "keyboard", "shell")?;
+    let log = "kalkan-keyboard.log";
+    let failed = |e: String| format!("keyboard input failed (see target/{log}): {e}");
+    let mut session = Session::start(&dir, &Machine::default(), log, SUITE_TIMEOUT)?;
+    session
+        .wait_for("Kalkan shell: type", SUITE_TIMEOUT)
+        .map_err(failed)?;
+    session.settle(TYPING_PAUSE, ACTION_TIMEOUT);
+    session.input(|qmp| qmp.type_text("help\n"))?;
+    // The kernel echoes what is typed on the keyboard like serial input.
+    session.wait_for("> help", ACTION_TIMEOUT).map_err(failed)?;
+    session
+        .wait_for("exit          shut down", ACTION_TIMEOUT)
+        .map_err(failed)?;
+    session.settle(TYPING_PAUSE, ACTION_TIMEOUT);
+    let shot = session.screenshot("kalkan-keyboard")?;
+    // The machine shuts down while Enter is still held.
+    session.input(|qmp| qmp.type_text("exit\n"))?;
+    let boot = session.finish(ACTION_TIMEOUT);
+
+    let mut problems = Vec::new();
+    common_problems(&boot, &mut problems);
+    for required in ["> exit", "[init] shell closed"] {
+        if !boot.has(required) {
+            problems.push(format!("missing log line: {required}"));
+        }
+    }
+    // The kernel's console fills the screen: text on a background.
+    if shot.is_uniform(shot.bounds()) {
+        problems.push("the screenshot (target/kalkan-keyboard.png) is blank".into());
+    }
+    if !problems.is_empty() {
+        return Err(failed(problems.join("; ")));
+    }
+    println!(
+        "    PASSED: `help` and `exit` typed on the PS/2 keyboard and answered; clean shutdown; \
+         the screen ({}x{}) in target/kalkan-keyboard.png",
+        shot.width, shot.height
+    );
+    Ok(())
 }
 
 /// Different boots must not share their address space layout.
@@ -377,6 +456,19 @@ fn variant(
     edit(&dir, &mut lines)?;
     write(&conf_path, (lines.join("\n") + "\n").as_bytes())?;
     Ok(dir)
+}
+
+/// A copy of the boot partition (`target/esp-<name>`) whose configuration asks
+/// the root task for `cmdline` (`shell` or `desktop`) after the suite.
+fn with_cmdline(esp: &Path, name: &str, cmdline: &str) -> Result<PathBuf> {
+    variant(esp, name, |_, conf| {
+        let path = conf
+            .iter()
+            .position(|l| l.trim_start().starts_with("path:"))
+            .ok_or("no `path:` line in limine.conf")?;
+        conf.insert(path + 1, format!("    cmdline: {cmdline}"));
+        Ok(())
+    })
 }
 
 /// Removes the BLAKE2b digest from the config line that loads `file`, so the
@@ -520,17 +612,49 @@ fn fail_closed_cpu_checks(esp: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The default machine with a local APIC in x2APIC mode. The local APIC is
+/// programmed through MSRs (x2APIC) when the CPU supports it and through MMIO
+/// (xAPIC) otherwise: both paths are exercised.
+fn x2apic() -> Machine<'static> {
+    Machine {
+        cpu: "max,+x2apic",
+        ..Machine::default()
+    }
+}
+
+/// The scenarios that run alone (`cargo xtask test --only <scenario>`).
+pub const ALONE: [&str; 4] = ["suite", "shell", "keyboard", "desktop"];
+
+/// Checks that `name` is one of the scenarios that run alone ([`ALONE`]).
+pub fn check_one(name: &str) -> Result<()> {
+    if ALONE.contains(&name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "unknown scenario `{name}`: --only takes one of {}",
+            ALONE.join(", ")
+        ))
+    }
+}
+
+/// Runs one of the scenarios that run alone ([`ALONE`]) on the test kernel in
+/// `esp`.
+pub fn run_one(esp: &Path, name: &str) -> Result<()> {
+    match name {
+        "suite" => suite(esp, &x2apic(), "kalkan-test.log", true, "x2APIC").map(drop),
+        "shell" => shell(esp),
+        "keyboard" => keyboard(esp),
+        "desktop" => desktop::scenario(esp),
+        _ => check_one(name),
+    }
+}
+
 /// Runs every scenario. With `quick`, only the suite on the default machine and
 /// one tamper test are run. `esp` holds a test kernel, `production` (not needed
 /// with `quick`) a normal one, and `plain` (likewise) the test kernel that
 /// `cargo xtask run` boots, without the audit after every trap.
 pub fn run(esp: &Path, production: Option<&Path>, plain: Option<&Path>, quick: bool) -> Result<()> {
-    // The local APIC is programmed through MSRs (x2APIC) when the CPU supports it
-    // and through MMIO (xAPIC) otherwise: both paths are exercised.
-    let x2apic = Machine {
-        cpu: "max,+x2apic",
-        ..Machine::default()
-    };
+    let x2apic = x2apic();
     let default = suite(esp, &x2apic, "kalkan-test.log", true, "x2APIC")?;
     if !quick {
         let small = suite(
@@ -573,9 +697,14 @@ pub fn run(esp: &Path, production: Option<&Path>, plain: Option<&Path>, quick: b
         )?;
         production_kernel(production.ok_or("no production kernel was built")?)?;
         shell(esp)?;
+        keyboard(esp)?;
         fail_closed_cpu_checks(esp)?;
     }
     boot_chain_tampering(esp, quick)?;
+    if !quick {
+        // The newest and longest scenario comes last.
+        desktop::scenario(esp)?;
+    }
     step(if quick {
         "quick test run PASSED"
     } else {

@@ -20,6 +20,8 @@
 //! | [`chacha20`]| ChaCha20 block function and fast-key-erasure CSPRNG               |
 //! | [`blake2b`] | BLAKE2b-512 (RFC 7693) used for boot-module integrity checks      |
 //! | [`nospec`]  | Spectre-v1 hardened index clamping                                |
+//! | [`input`]   | Keyboard decoder, line editor and event queue of console input    |
+//! | [`mouse`]   | PS/2 mouse packet decoder                                         |
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -40,6 +42,7 @@ pub mod cspace;
 pub mod elf;
 pub mod hex;
 pub mod input;
+pub mod mouse;
 pub mod nospec;
 pub mod rights;
 

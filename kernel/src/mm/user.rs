@@ -103,6 +103,42 @@ impl AddressSpace {
 
     /// Maps one user page. The caller has validated `vaddr`.
     pub fn map(&mut self, vaddr: u64, phys: u64, perms: UserPerms) -> Result<(), MapError> {
+        self.map_leaf(vaddr, phys, perms.leaf_flags())
+    }
+
+    /// Maps `pages` consecutive pages of device memory (the screen) at `vaddr`,
+    /// all or nothing: user read-write, never executable, and with the memory
+    /// type of the kernel's own framebuffer mapping (PAT entry 1, which
+    /// `cpu::enable_write_combining` makes write-combining), so that the two
+    /// mappings of the same pixels never disagree. The caller has validated the
+    /// range.
+    ///
+    /// The physical pages are not frames: nothing here or in
+    /// [`Self::unmap_device`] ever frees them, and the kernel never copies to or
+    /// from them (see [`Self::copy_from_user`]).
+    pub fn map_device(&mut self, vaddr: u64, phys: u64, pages: u64) -> Result<(), MapError> {
+        const DEVICE: u64 = USER | WRITABLE | NO_EXECUTE | WRITE_THROUGH;
+        for i in 0..pages {
+            let offset = i * PAGE_SIZE;
+            if let Err(e) = self.map_leaf(vaddr + offset, phys + offset, DEVICE) {
+                // Roll back the pages mapped so far: the failed one belongs to
+                // someone else (or was never mapped).
+                self.unmap_device(vaddr, i);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes `pages` pages of a mapping made by [`Self::map_device`]. The pages
+    /// stay with the device.
+    pub fn unmap_device(&mut self, vaddr: u64, pages: u64) {
+        for i in 0..pages {
+            self.unmap(vaddr + i * PAGE_SIZE);
+        }
+    }
+
+    fn map_leaf(&mut self, vaddr: u64, phys: u64, leaf_flags: u64) -> Result<(), MapError> {
         assert!(
             vaddr.is_multiple_of(PAGE_SIZE) && abi::is_user_range(vaddr, PAGE_SIZE),
             "user mapping outside user space"
@@ -120,7 +156,7 @@ impl AddressSpace {
             self.pml4,
             vaddr,
             phys,
-            perms.leaf_flags(),
+            leaf_flags,
             PageSize::Size4K,
             &mut alloc_table,
         );
@@ -173,6 +209,9 @@ impl AddressSpace {
     }
 
     /// Copies `dst.len()` bytes from user address `src`.
+    ///
+    /// Only RAM is copied: a range that touches device memory (the screen) is
+    /// refused, because the kernel's direct map covers RAM alone.
     pub fn copy_from_user(&self, src: u64, dst: &mut [u8]) -> Result<(), BadAddress> {
         self.walk(src, dst.len(), |phys, offset, len| {
             // SAFETY: `phys` is a mapped user frame inside the direct map and the
@@ -207,7 +246,7 @@ impl AddressSpace {
         // Validate the whole range before touching anything (all-or-nothing).
         let mut va = addr & !(PAGE_SIZE - 1);
         while va < addr + len as u64 {
-            self.translate(va).ok_or(BadAddress)?;
+            self.translate_ram(va).ok_or(BadAddress)?;
             va += PAGE_SIZE;
         }
         let mut done = 0usize;
@@ -215,11 +254,19 @@ impl AddressSpace {
             let va = addr + done as u64;
             let in_page = (PAGE_SIZE - (va % PAGE_SIZE)) as usize;
             let chunk = in_page.min(len - done);
-            let t = self.translate(va).ok_or(BadAddress)?;
+            let t = self.translate_ram(va).ok_or(BadAddress)?;
             f(t.phys, done, chunk);
             done += chunk;
         }
         Ok(())
+    }
+
+    /// Like [`Self::translate`], but only for RAM: the kernel reaches user pages
+    /// through its direct map, which does not cover device memory. Without this
+    /// check, `phys_to_virt` of a screen page would point wherever the direct
+    /// map's window happens to end — unmapped, or another kernel region.
+    fn translate_ram(&self, vaddr: u64) -> Option<Translation> {
+        self.translate(vaddr).filter(|t| !t.device)
     }
 }
 

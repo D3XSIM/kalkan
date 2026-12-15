@@ -18,6 +18,7 @@ use crate::mm::user::AddressSpace;
 
 pub type ThreadId = Id<Thread>;
 pub type EndpointId = Id<Endpoint>;
+pub type NotificationId = Id<Notification>;
 pub type VSpaceId = Id<VSpace>;
 pub type FrameId = Id<Frame>;
 pub type UntypedId = Id<Untyped>;
@@ -40,19 +41,25 @@ pub enum Object {
     Thread(ThreadId),
     /// An IPC endpoint.
     Endpoint(EndpointId),
+    /// A notification: signal bits a thread can wait on.
+    Notification(NotificationId),
     /// The kernel debug console.
     Console,
     /// The kernel's random number generator.
     Entropy,
     /// A boot image (by index): a program that was verified at boot.
     Image(u8),
+    /// The screen: the framebuffer above the kernel's strip. `mapped` records
+    /// where *this capability* mapped it, as for a frame.
+    Screen { mapped: Option<ScreenMapping> },
 }
 
 impl CapObject for Object {
     fn derive(&self) -> Self {
         match *self {
-            // A derived frame capability starts out unmapped.
+            // A derived frame or screen capability starts out unmapped.
             Self::Frame { id, .. } => Self::Frame { id, mapped: None },
+            Self::Screen { .. } => Self::Screen { mapped: None },
             other => other,
         }
     }
@@ -68,9 +75,11 @@ impl Object {
             Self::VSpace(_) => abi::obj::VSPACE,
             Self::Thread(_) => abi::obj::THREAD,
             Self::Endpoint(_) => abi::obj::ENDPOINT,
+            Self::Notification(_) => abi::obj::NOTIFICATION,
             Self::Console => abi::obj::CONSOLE,
             Self::Entropy => abi::obj::ENTROPY,
             Self::Image(_) => abi::obj::IMAGE,
+            Self::Screen { .. } => abi::obj::SCREEN,
         }
     }
 }
@@ -82,6 +91,39 @@ pub struct Mapping {
     pub vaddr: u64,
     pub writable: bool,
     pub executable: bool,
+}
+
+/// Where a screen capability mapped the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenMapping {
+    pub vspace: VSpaceId,
+    pub vaddr: u64,
+}
+
+/// The screen the kernel hands out: the framebuffer minus the strip at its
+/// bottom, which only the kernel draws. There is at most one, and it lives as
+/// long as the kernel.
+#[derive(Clone, Copy, Debug)]
+pub struct Screen {
+    /// Physical address of the framebuffer: page aligned, device memory (never
+    /// RAM, never a frame).
+    pub phys: u64,
+    /// Pixels per row.
+    pub width: u64,
+    /// Rows a holder may draw: every whole row above the strip.
+    pub height: u64,
+    /// Bytes per row.
+    pub pitch: u64,
+    /// Pixel format (`abi::screen`).
+    pub format: u64,
+    /// Size of a mapping: whole pages from the start of the framebuffer, every
+    /// one of them above the strip.
+    pub bytes: u64,
+    /// Size of the whole framebuffer, strip included, in whole pages.
+    pub span: u64,
+    /// Mappings that exist (made through a capability, in an address space that
+    /// still exists).
+    pub mappings: u32,
 }
 
 /// Who pays for an object, so the budget is refunded when it is destroyed.
@@ -120,6 +162,21 @@ pub struct Endpoint {
     pub charge: Charge,
 }
 
+/// A word of signal bits and the threads waiting for one to be set.
+///
+/// Signalling never blocks and never allocates: it ORs the badge of the
+/// signaller's capability into `word` (so a waiter learns *who* signalled), or
+/// hands the bits straight to the first waiting thread. However often a
+/// notification is signalled, it holds one word.
+#[derive(Debug, Default)]
+pub struct Notification {
+    pub word: u64,
+    pub waiters: VecDeque<ThreadId>,
+    /// Capabilities to the notification.
+    pub refs: u32,
+    pub charge: Charge,
+}
+
 /// An address space plus the frames the kernel loaded into it (program image and
 /// stack), which are freed together with it.
 #[derive(Debug)]
@@ -128,6 +185,8 @@ pub struct VSpace {
     pub owned_frames: Vec<u64>,
     /// Capabilities + threads referring to this address space.
     pub refs: u32,
+    /// Screen mappings in this address space: they disappear with it.
+    pub screen_maps: u32,
 }
 
 impl Drop for VSpace {
@@ -161,6 +220,8 @@ pub enum ThreadState {
     BlockedRecv(EndpointId),
     /// Waiting for the reply to a call.
     BlockedReply,
+    /// Waiting for a notification to be signalled.
+    BlockedNotify(NotificationId),
 }
 
 #[derive(Debug)]

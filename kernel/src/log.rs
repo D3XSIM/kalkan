@@ -52,6 +52,8 @@ pub fn _print(args: fmt::Arguments<'_>) {
 
 /// Prints even if the log lock is held (panic path only).
 pub fn print_force(args: fmt::Arguments<'_>) {
+    // Even in the middle of a process's output, this is the kernel speaking.
+    fbcon::untrusted(false);
     let _ = Sink.write_fmt(args);
     fbcon::flush();
 }
@@ -61,9 +63,11 @@ pub fn print_force(args: fmt::Arguments<'_>) {
 /// Untrusted output is sanitised: only printable ASCII, newline and tab pass
 /// through; everything else (including ESC) is replaced by `?`. A process can
 /// therefore never inject terminal escape sequences into the operator's console
-/// or forge kernel log lines.
+/// or forge kernel log lines. Nor does its output ever reach the strip at the
+/// bottom of the screen, which shows the kernel's own lines only.
 pub fn write_untrusted(prefix: &str, bytes: &[u8]) {
     let _guard = LOG.lock();
+    fbcon::untrusted(true);
     let mut line_start = true;
     for &b in bytes {
         if line_start {
@@ -89,6 +93,7 @@ pub fn write_untrusted(prefix: &str, bytes: &[u8]) {
     if !line_start {
         emit(b"\n");
     }
+    fbcon::untrusted(false);
     fbcon::flush();
 }
 

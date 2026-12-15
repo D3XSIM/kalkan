@@ -20,6 +20,13 @@
 //! of page tables must match the quota counter (every
 //! [`PAGE_WALK_INTERVAL`]-th audit and at boot and shutdown, as walking every
 //! table is slow).
+//!
+//! The screen is checked the same way: the number of mappings and the count of
+//! each address space must match the records of the screen capabilities, every
+//! record must be in the page tables, every page of the framebuffer found in
+//! them must belong to a record (at its offset, writable, never executable,
+//! never a page of the strip), and the console must keep to its strip exactly
+//! while a mapping exists.
 
 use alloc::format;
 use alloc::string::String;
@@ -28,7 +35,7 @@ use alloc::vec::Vec;
 use super::Kernel;
 use super::object::*;
 use crate::mm::paging::ADDR_MASK;
-use crate::mm::paging::flags::{HUGE, NO_EXECUTE, USER, WRITABLE};
+use crate::mm::paging::flags::{HUGE, NO_CACHE, NO_EXECUTE, USER, WRITABLE, WRITE_THROUGH};
 
 /// Every how many audits the user page tables are walked completely.
 pub const PAGE_WALK_INTERVAL: u64 = 64;
@@ -45,6 +52,7 @@ pub struct Census {
     pub capabilities: usize,
     pub threads: usize,
     pub endpoints: usize,
+    pub notifications: usize,
     pub frames: usize,
     pub vspaces: usize,
     pub untypeds: usize,
@@ -74,8 +82,10 @@ impl Kernel {
                 Object::Frame { id, .. } => self.frames.contains(id),
                 Object::VSpace(id) => self.vspaces.contains(id),
                 Object::Endpoint(id) => self.endpoints.contains(id),
+                Object::Notification(id) => self.notifications.contains(id),
                 // Thread capabilities are weak references by design.
                 Object::Thread(_) | Object::Console | Object::Entropy | Object::Image(_) => true,
+                Object::Screen { .. } => self.screen.is_some(),
             };
             ensure(alive, || {
                 format!("capability to a destroyed object: {obj:?}")
@@ -188,6 +198,39 @@ impl Kernel {
             }
         }
 
+        // --- notifications: reference counts, waiters, pending bits
+        for (id, n) in self.notifications.iter() {
+            census.notifications += 1;
+            let cap_refs = caps
+                .iter()
+                .filter(|o| **o == Object::Notification(id))
+                .count();
+            ensure(n.refs as usize == cap_refs && cap_refs > 0, || {
+                format!(
+                    "notification {id:?}: refs {} but {cap_refs} capabilities",
+                    n.refs
+                )
+            })?;
+            ensure(n.word == 0 || n.waiters.is_empty(), || {
+                format!("notification {id:?} has pending bits and waiting threads at once")
+            })?;
+            for (i, t) in n.waiters.iter().enumerate() {
+                ensure(
+                    self.threads
+                        .get(*t)
+                        .is_some_and(|th| th.state == ThreadState::BlockedNotify(id)),
+                    || {
+                        format!(
+                            "notification {id:?} queues thread {t:?}, which is not waiting on it"
+                        )
+                    },
+                )?;
+                ensure(!n.waiters.iter().take(i).any(|o| o == t), || {
+                    format!("notification {id:?} queues thread {t:?} twice")
+                })?;
+            }
+        }
+
         // --- address spaces
         for (id, v) in self.vspaces.iter() {
             census.vspaces += 1;
@@ -208,24 +251,38 @@ impl Kernel {
             )?;
         }
 
+        // --- the screen: mapping records and counters
+        let screen_maps = self.audit_screen(&caps)?;
+        let screen_pages = self.screen.map_or(0, |s| s.bytes / crate::mm::PAGE_SIZE);
+
         // --- page tables, the other way round (see the module documentation)
         if !scheduling || self.stats.audits.is_multiple_of(PAGE_WALK_INTERVAL) {
             for (id, v) in self.vspaces.iter() {
                 let mut stray: Option<(u64, u64)> = None;
+                let mut on_screen = 0u64;
                 let (found, counted) = v.space.census(&mut |vaddr, entry| {
                     let phys = entry & ADDR_MASK;
                     let writable = entry & WRITABLE != 0;
                     let executable = entry & NO_EXECUTE == 0;
-                    let by_capability = mappings.iter().any(|(f, m)| {
-                        m.vspace == id
-                            && m.vaddr == vaddr
-                            && m.writable == writable
-                            && m.executable == executable
-                            && self.frames.get(*f).is_some_and(|fr| fr.phys == phys)
-                    });
-                    let loaded = v.owned_frames.contains(&phys);
                     let sound = entry & USER != 0 && entry & HUGE == 0 && !(writable && executable);
-                    if stray.is_none() && !(sound && (by_capability || loaded)) {
+                    // A page of the framebuffer must belong to a screen mapping;
+                    // every other page is RAM, with the ordinary memory type.
+                    let accounted =
+                        if let Some(ok) = self.screen_page(&screen_maps, id, vaddr, entry) {
+                            on_screen += 1;
+                            ok
+                        } else {
+                            let by_capability = mappings.iter().any(|(f, m)| {
+                                m.vspace == id
+                                    && m.vaddr == vaddr
+                                    && m.writable == writable
+                                    && m.executable == executable
+                                    && self.frames.get(*f).is_some_and(|fr| fr.phys == phys)
+                            });
+                            let loaded = v.owned_frames.contains(&phys);
+                            entry & (WRITE_THROUGH | NO_CACHE) == 0 && (by_capability || loaded)
+                        };
+                    if stray.is_none() && !(sound && accounted) {
                         stray = Some((vaddr, entry));
                     }
                 });
@@ -234,6 +291,10 @@ impl Kernel {
                         "vspace {id:?}: page {vaddr:#x} (entry {entry:#x}) is unaccounted for"
                     ));
                 }
+                let records = screen_maps.iter().filter(|m| m.vspace == id).count() as u64;
+                ensure(on_screen == records * screen_pages, || {
+                    format!("vspace {id:?}: {on_screen} screen pages for {records} screen mappings")
+                })?;
                 ensure(found == counted, || {
                     format!("vspace {id:?}: {found} page tables exist, the quota counts {counted}")
                 })?;
@@ -261,6 +322,11 @@ impl Kernel {
                     .endpoints
                     .iter()
                     .map(|(_, e)| charged(e.charge))
+                    .sum::<u64>()
+                + self
+                    .notifications
+                    .iter()
+                    .map(|(_, n)| charged(n.charge))
                     .sum::<u64>();
             ensure(u.remaining + spent == u.total, || {
                 format!(
@@ -325,11 +391,15 @@ impl Kernel {
             let consistent = match t.state {
                 ThreadState::BlockedSend(ep) => queued(ep, true),
                 ThreadState::BlockedRecv(ep) => queued(ep, false),
+                ThreadState::BlockedNotify(n) => self
+                    .notifications
+                    .get(n)
+                    .is_some_and(|n| n.waiters.iter().filter(|x| **x == id).count() == 1),
                 ThreadState::Inactive | ThreadState::Ready | ThreadState::BlockedReply => true,
             };
             ensure(consistent, || {
                 format!(
-                    "thread {id:?} is {:?} but not queued on that endpoint",
+                    "thread {id:?} is {:?} but not queued on that object",
                     t.state
                 )
             })?;

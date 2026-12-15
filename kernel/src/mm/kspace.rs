@@ -66,6 +66,9 @@ pub struct Layout {
     pub lapic_virt: u64,
     /// The kernel's mapping of the framebuffer (0 if there is none).
     pub framebuffer_virt: u64,
+    /// Physical address of the framebuffer (meaningful only when
+    /// `framebuffer_virt` is not 0): a page-aligned device range, never RAM.
+    pub framebuffer_phys: u64,
     /// Base of the kernel's direct map of physical memory.
     pub direct_map: u64,
     pub slots: [usize; 3],
@@ -306,6 +309,7 @@ pub fn build(
                     .expect("map framebuffer");
                 }
                 layout.framebuffer_virt = virt;
+                layout.framebuffer_phys = phys;
             }
         }
     }

@@ -15,6 +15,8 @@
 #![no_std]
 #![no_main]
 
+mod desktop;
+mod jobs;
 mod shell;
 
 use core::fmt::Display;
@@ -43,12 +45,23 @@ const QUOTA_FIRST: u64 = 24;
 const QUOTA_LAST: u64 = 63;
 // Slots above the probe capabilities.
 // Process life-cycle tests: an endpoint the root task calls a probe on, and one
-// whose only capability is dropped (slots 188..=199 are free).
+// whose only capability is dropped (slot 189 and 197..=199 are free).
 const SERVER: u64 = 190;
 const ORPHAN: u64 = 191;
+// The screen tests.
+const SCREEN_COPY: u64 = 192;
+const SCREEN_RO: u64 = 193;
+const SCREEN_WO: u64 = 194;
+const SCREEN_FRAME: u64 = 195;
+const VSPACE_RO: u64 = 196;
 const PAGE_A: u64 = 200;
 const PAGE_B: u64 = 201;
 const LEAK: u64 = 204;
+// Notifications.
+const NTFN: u64 = 208;
+const NTFN_COPY: u64 = 209;
+/// Badge index of the processes in the notification tests.
+const NOTIFY_INDEX: u64 = 3000;
 
 // Virtual addresses for test mappings.
 const VA_FRAME: u64 = 0x0000_5000_0000_0000;
@@ -58,7 +71,10 @@ const VA_ALIAS_W: u64 = 0x0000_5000_0003_0000;
 const VA_ALIAS_X: u64 = 0x0000_5000_0004_0000;
 const VA_PAIR: u64 = 0x0000_5000_0010_0000;
 const VA_LEAK: u64 = 0x0000_3000_0000_0000;
+const VA_SCREEN: u64 = 0x0000_5100_0000_0000;
+const VA_SCREEN_2: u64 = 0x0000_5200_0000_0000;
 const KERNEL_ADDR: u64 = 0xffff_8000_0000_0000;
+const PAGE: u64 = abi::PAGE_SIZE;
 
 struct Suite {
     passed: u32,
@@ -71,6 +87,12 @@ impl Suite {
     fn skip(&mut self, name: &str, why: &str) {
         self.skipped += 1;
         println!("  [SKIP] {name} ({why})");
+    }
+
+    /// Tests that do not apply to this machine, because it lacks the hardware
+    /// they need: neither passed nor skipped.
+    fn not_applicable(&mut self, name: &str, why: &str) {
+        println!("  [N/A] {name} ({why})");
     }
 
     fn check(&mut self, name: &str, ok: bool, detail: impl Display) {
@@ -500,6 +522,308 @@ fn copy_tests(s: &mut Suite) {
     );
 }
 
+/// The screen: a capability maps every row above the kernel's strip and nothing
+/// else, once per capability, under the usual rules for rights, addresses and
+/// lifetime — and the kernel never copies from the pixels.
+fn screen_tests(s: &mut Suite, test_kernel: bool) {
+    use core::ptr::{read_volatile, write_volatile};
+    use core::sync::atomic::{Ordering, fence};
+
+    section("screen");
+    let info = match k::screen_info(slot::SCREEN) {
+        Ok(info) => info,
+        Err(e) => {
+            s.check(
+                "no screen capability without a framebuffer",
+                e == Error::EmptySlot,
+                format_args!("screen_info: {}", e.name()),
+            );
+            s.not_applicable("drawing on the screen", "this machine has no framebuffer");
+            return;
+        }
+    };
+    let rw = Rights::READ.union(Rights::WRITE);
+    let rows = info.height * info.pitch;
+    s.check(
+        "screen geometry",
+        info.width > 0
+            && info.pitch >= info.width * 4
+            && info.height > 0
+            && info.bytes.is_multiple_of(PAGE)
+            && rows <= info.bytes
+            && info.bytes < rows + info.pitch,
+        format_args!(
+            "{}x{} pixels above the kernel's strip, {} bytes per row, {} pages",
+            info.width,
+            info.height,
+            info.pitch,
+            info.bytes / PAGE
+        ),
+    );
+    let map = |screen: u64, vaddr: u64| k::screen_map(screen, slot::SELF_VSPACE, vaddr);
+    // SAFETY: the root task touches the pixels through raw pointers only, never
+    // through a reference, and never after unmapping them.
+    let unmap = |screen: u64| unsafe { k::screen_unmap(screen) };
+    let read_from = |ptr: u64, len: u64| {
+        // SAFETY: debug_write only reads; the kernel validates the range.
+        unsafe { k::syscall(abi::sys::DEBUG_WRITE, [slot::CONSOLE, ptr, len, 0, 0, 0]) }.status()
+    };
+    // Whether the screen-sized range at `vaddr` is free: a frame maps at its
+    // first and at its last page.
+    let free = |vaddr: u64| {
+        [vaddr, vaddr + info.bytes - PAGE].into_iter().all(|page| {
+            let mapped = k::vspace_map(slot::SELF_VSPACE, SCREEN_FRAME, page, rw).is_ok();
+            // SAFETY: nothing uses the frame's page.
+            mapped && unsafe { k::vspace_unmap(SCREEN_FRAME) }.is_ok()
+        })
+    };
+
+    s.expect_err(
+        "unaligned screen mapping",
+        map(slot::SCREEN, VA_SCREEN + 8),
+        Error::BadAddress,
+    );
+    s.expect_err(
+        "screen mapped at the null page",
+        map(slot::SCREEN, 0),
+        Error::BadAddress,
+    );
+    s.expect_err(
+        "screen mapped into the kernel half",
+        map(slot::SCREEN, KERNEL_ADDR),
+        Error::BadAddress,
+    );
+    s.expect_err(
+        "screen mapping that runs past the top of user space",
+        map(slot::SCREEN, abi::USER_TOP - PAGE),
+        Error::BadAddress,
+    );
+    if s.expect_ok("map the screen", map(slot::SCREEN, VA_SCREEN))
+        .is_none()
+    {
+        return;
+    }
+    // SAFETY: the screen is mapped read-write at VA_SCREEN for `info.bytes`
+    // bytes; device memory, accessed through raw pointers only.
+    let blank = unsafe {
+        let pixels = VA_SCREEN as *const u32;
+        let first = read_volatile(pixels);
+        (0..(info.bytes / 4) as usize).all(|i| read_volatile(pixels.add(i)) == first)
+    };
+    s.check(
+        "a fresh mapping shows none of the console's text",
+        blank,
+        "every pixel of it has the same colour",
+    );
+    // SAFETY: as above.
+    let drawn = unsafe {
+        let (first, last) = (
+            VA_SCREEN as *mut u32,
+            (VA_SCREEN + info.bytes - 4) as *mut u32,
+        );
+        for x in 0..info.width.min(256) as usize {
+            write_volatile(first.add(x), 0x00d2_9922);
+        }
+        write_volatile(last, 0x00d2_9922);
+        fence(Ordering::SeqCst);
+        read_volatile(first) == 0x00d2_9922 && read_volatile(last) == 0x00d2_9922
+    };
+    s.check(
+        "draw on the mapped screen",
+        drawn,
+        "its first and last pixel written and read back",
+    );
+    s.expect_err(
+        "the kernel refuses to copy from screen memory",
+        read_from(VA_SCREEN, 16),
+        Error::BadAddress,
+    );
+    let straddle = k::retype(slot::UNTYPED, abi::obj::FRAME, SCREEN_FRAME).is_ok()
+        && k::vspace_map(slot::SELF_VSPACE, SCREEN_FRAME, VA_SCREEN - PAGE, rw).is_ok()
+        && read_from(VA_SCREEN - 8, 16) == Err(Error::BadAddress);
+    // SAFETY: nothing uses the frame's page.
+    let _ = unsafe { k::vspace_unmap(SCREEN_FRAME) };
+    s.check(
+        "the kernel refuses a buffer that runs from memory into the screen",
+        straddle,
+        "refused as a whole",
+    );
+    s.expect_err(
+        "the same screen capability mapped twice",
+        map(slot::SCREEN, VA_SCREEN_2),
+        Error::AlreadyMapped,
+    );
+
+    // Derived copies start unmapped and map on their own.
+    s.expect_ok(
+        "derive a copy of the screen capability",
+        k::cap_mint(slot::SCREEN, SCREEN_COPY, rw, 0),
+    );
+    s.expect_err(
+        "a derived copy starts unmapped",
+        unmap(SCREEN_COPY),
+        Error::InvalidState,
+    );
+    s.expect_err(
+        "screen mapped over pages in use",
+        map(SCREEN_COPY, VA_SCREEN + PAGE),
+        Error::AlreadyMapped,
+    );
+    // All or nothing: refused while only the last page of the range is in use,
+    // then the whole range maps once that page is free again.
+    let blocked = k::vspace_map(
+        slot::SELF_VSPACE,
+        SCREEN_FRAME,
+        VA_SCREEN_2 + info.bytes - PAGE,
+        rw,
+    )
+    .is_ok()
+        && map(SCREEN_COPY, VA_SCREEN_2) == Err(Error::AlreadyMapped);
+    // SAFETY: nothing uses the frame's page.
+    let _ = unsafe { k::vspace_unmap(SCREEN_FRAME) };
+    s.check(
+        "a refused screen mapping leaves no page behind",
+        blocked && map(SCREEN_COPY, VA_SCREEN_2).is_ok(),
+        "refused while its last page was in use, then mapped whole",
+    );
+    // SAFETY: both mappings are live and show the same pixels.
+    let shared = unsafe {
+        write_volatile((VA_SCREEN_2 + 4) as *mut u32, 0x0022_99d2);
+        fence(Ordering::SeqCst);
+        read_volatile((VA_SCREEN + 4) as *const u32) == 0x0022_99d2
+    };
+    s.check(
+        "a copy maps the same pixels elsewhere",
+        shared,
+        "drawn through one mapping, read through the other",
+    );
+    s.expect_ok("unmap the copy's mapping", unmap(SCREEN_COPY));
+    s.expect_err(
+        "unmap a screen capability twice",
+        unmap(SCREEN_COPY),
+        Error::InvalidState,
+    );
+
+    // Rights and types.
+    let _ = k::cap_mint(slot::SCREEN, SCREEN_RO, Rights::READ, 0);
+    let _ = k::cap_mint(slot::SCREEN, SCREEN_WO, Rights::WRITE, 0);
+    let _ = k::cap_mint(slot::SELF_VSPACE, VSPACE_RO, Rights::READ, 0);
+    s.check(
+        "a READ-only copy reads the geometry",
+        k::screen_info(SCREEN_RO) == Ok(info),
+        "the same geometry",
+    );
+    s.expect_err(
+        "screen mapped through a READ-only capability",
+        map(SCREEN_RO, VA_SCREEN_2),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "screen geometry read through a WRITE-only capability",
+        k::screen_info(SCREEN_WO),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "screen mapped through a READ-only address space capability",
+        k::screen_map(SCREEN_COPY, VSPACE_RO, VA_SCREEN_2),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "console used as a screen",
+        k::screen_info(slot::CONSOLE),
+        Error::WrongType,
+    );
+    s.expect_err(
+        "console used as the address space for the screen",
+        k::screen_map(SCREEN_COPY, slot::CONSOLE, VA_SCREEN_2),
+        Error::WrongType,
+    );
+    s.expect_err(
+        "address space used as a screen",
+        unmap(slot::SELF_VSPACE),
+        Error::WrongType,
+    );
+
+    // A mapping ends with its capability.
+    let mapped = map(SCREEN_WO, VA_SCREEN_2).is_ok();
+    let deleted = k::cap_delete(SCREEN_WO).is_ok();
+    s.check(
+        "deleting a mapped screen capability removes its mapping",
+        mapped && deleted && free(VA_SCREEN_2),
+        "a frame maps at the first and last page of its range afterwards",
+    );
+    let mapped = k::cap_mint(SCREEN_COPY, SCREEN_WO, Rights::WRITE, 0).is_ok()
+        && map(SCREEN_WO, VA_SCREEN_2).is_ok();
+    let revoked = k::cap_revoke(SCREEN_COPY).is_ok();
+    s.check(
+        "revoking a screen capability removes the mappings of its copies",
+        mapped && revoked && k::cap_info(SCREEN_WO).is_err() && free(VA_SCREEN_2),
+        "the copy is gone and its range is free",
+    );
+    // ... and with its address space. The capability then counts as mapped
+    // until it is unmapped, as a frame capability does.
+    let mapped = k::process_spawn(slot::IMAGE_SANDBOX, PAGE_A, PAGE_B).is_ok()
+        && k::screen_map(SCREEN_COPY, PAGE_B, VA_SCREEN_2).is_ok();
+    let _ = k::thread_kill(PAGE_A);
+    let _ = k::cap_delete(PAGE_A);
+    let _ = k::cap_delete(PAGE_B);
+    s.check(
+        "a screen mapping ends with its address space",
+        mapped
+            && map(SCREEN_COPY, VA_SCREEN_2) == Err(Error::AlreadyMapped)
+            && unmap(SCREEN_COPY).is_ok()
+            && map(SCREEN_COPY, VA_SCREEN_2).is_ok()
+            && unmap(SCREEN_COPY).is_ok(),
+        "its capability counts as mapped until it is unmapped, then maps again",
+    );
+    let top = abi::USER_TOP - info.bytes;
+    s.check(
+        "screen mapped right below the top of user space",
+        map(SCREEN_COPY, top).is_ok() && unmap(SCREEN_COPY).is_ok() && free(top),
+        "its last page is the last page of user space",
+    );
+
+    let _ = k::cap_delete(SCREEN_COPY);
+
+    // Map, unmap and revoke over and over. The root task's own mapping stays,
+    // so the console is not redrawn every round.
+    if test_kernel {
+        let cycle = || {
+            let _ = k::cap_mint(slot::SCREEN, SCREEN_COPY, rw, 0);
+            let _ = map(SCREEN_COPY, VA_SCREEN_2);
+            let _ = unmap(SCREEN_COPY);
+            let _ = map(SCREEN_COPY, VA_SCREEN_2);
+            let _ = k::cap_mint(SCREEN_COPY, SCREEN_WO, Rights::WRITE, 0);
+            let _ = map(SCREEN_WO, top);
+            let _ = map(SCREEN_WO, top); // refused: already mapped
+            let _ = k::cap_revoke(SCREEN_COPY);
+            let _ = k::cap_delete(SCREEN_COPY);
+        };
+        for _ in 0..4 {
+            cycle(); // warm up
+        }
+        let before = k::kernel_stats(slot::CONSOLE).ok();
+        for _ in 0..100 {
+            cycle();
+        }
+        let after = k::kernel_stats(slot::CONSOLE).ok();
+        s.check(
+            "100 screen map, unmap and revoke cycles leak nothing",
+            no_growth(before, after),
+            StatsChange(before, after),
+        );
+    }
+    s.expect_ok("unmap the screen", unmap(slot::SCREEN));
+    s.check(
+        "an unmapped screen range is free again",
+        free(VA_SCREEN),
+        "a frame maps at its first and last page",
+    );
+    for cap in [SCREEN_RO, SCREEN_FRAME, VSPACE_RO] {
+        let _ = k::cap_delete(cap);
+    }
+}
+
 /// System calls added for the entropy capability, `thread_kill` and the test-only
 /// diagnostics.
 fn kernel_interface_tests(s: &mut Suite, test_kernel: bool) {
@@ -615,7 +939,7 @@ fn kernel_interface_tests(s: &mut Suite, test_kernel: bool) {
         s.check(
             "created and killed processes leave nothing behind",
             no_growth(before, after),
-            format_args!("{}", StatsLine(after.unwrap_or_default())),
+            StatsChange(before, after),
         );
     }
 
@@ -644,6 +968,289 @@ fn kernel_interface_tests(s: &mut Suite, test_kernel: bool) {
     }
 }
 
+/// Notifications within the root task: signals, badges, rights, the console
+/// binding.
+fn notification_tests(s: &mut Suite) {
+    section("notifications");
+    let budget = || k::cap_info(slot::UNTYPED).map_or(0, |i| i.detail);
+    let before = budget();
+    if k::retype(slot::UNTYPED, abi::obj::NOTIFICATION, NTFN).is_err() {
+        s.check("create a notification", false, "retype failed");
+        return;
+    }
+    let charged = before.saturating_sub(budget());
+    s.check(
+        "create a notification from the memory budget",
+        k::cap_info(NTFN).is_ok_and(|i| {
+            i.obj_type == abi::obj::NOTIFICATION
+                && i.rights == Rights::READ.union(Rights::WRITE).union(Rights::GRANT)
+        }) && charged == abi::cost::NOTIFICATION,
+        format_args!("{charged} bytes charged"),
+    );
+    s.check(
+        "nothing is pending in a new notification",
+        k::notify_poll(NTFN) == Ok(0),
+        "poll returns 0 without blocking",
+    );
+    let signalled = k::notify_signal(NTFN).is_ok() && k::notify_signal(NTFN).is_ok();
+    s.check(
+        "unbadged signals set bit 0 and coalesce",
+        signalled && k::notify_poll(NTFN) == Ok(1) && k::notify_poll(NTFN) == Ok(0),
+        "two signals, one bit, cleared when taken",
+    );
+    let _ = k::cap_mint(NTFN, NTFN_COPY, Rights::WRITE, 0b100);
+    let _ = k::cap_mint(NTFN, SCRATCH, Rights::WRITE, 0b10_0000);
+    let _ = k::notify_signal(NTFN_COPY);
+    let _ = k::notify_signal(SCRATCH);
+    s.check(
+        "the badges of the signallers tell the waiter who signalled",
+        k::notify_wait(NTFN) == Ok(0b10_0100),
+        "the wait returned at once with both badges",
+    );
+    s.expect_err(
+        "waiting needs READ on the notification",
+        k::notify_wait(NTFN_COPY),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "polling needs READ on the notification",
+        k::notify_poll(NTFN_COPY),
+        Error::PermissionDenied,
+    );
+    let _ = k::cap_delete(NTFN_COPY);
+    let _ = k::cap_delete(SCRATCH);
+    let _ = k::cap_mint(NTFN, NTFN_COPY, Rights::READ, 0);
+    s.expect_err(
+        "signalling needs WRITE on the notification",
+        k::notify_signal(NTFN_COPY),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "binding console input needs WRITE on the notification",
+        k::console_notify(slot::CONSOLE, Some(NTFN_COPY)),
+        Error::PermissionDenied,
+    );
+    let _ = k::cap_delete(NTFN_COPY);
+    s.expect_err(
+        "binding console input needs READ on the console",
+        k::console_notify(CONSOLE_W, Some(NTFN)),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "binding console input to something that is not a console",
+        k::console_notify(slot::ENTROPY, Some(NTFN)),
+        Error::WrongType,
+    );
+    s.expect_err(
+        "an entropy capability is no notification",
+        k::notify_wait(slot::ENTROPY),
+        Error::WrongType,
+    );
+    s.expect_err(
+        "a console capability is no notification",
+        k::notify_signal(slot::CONSOLE),
+        Error::WrongType,
+    );
+    let _ = k::notify_signal(NTFN);
+    let detail = k::cap_info(NTFN).map(|i| i.detail);
+    s.check(
+        "cap_info does not reveal pending signals",
+        detail == Ok(0) && k::notify_poll(NTFN) == Ok(1),
+        "only READ on the notification shows them",
+    );
+    let bound = k::console_notify(slot::CONSOLE, Some(NTFN));
+    let unbound = k::console_notify(slot::CONSOLE, None);
+    let _ = k::notify_poll(NTFN);
+    s.check(
+        "bind console input to a notification and unbind it",
+        bound.is_ok() && unbound.is_ok(),
+        "READ on the console, WRITE on the notification",
+    );
+    let _ = k::cap_delete(NTFN);
+    s.check(
+        "deleting the notification refunds its budget",
+        budget() == before,
+        format_args!("{} bytes left", budget()),
+    );
+}
+
+/// Event mode of console input. Nothing is typed while the suite runs, so the
+/// queue stays empty: what keys and the mouse produce is tested on the host
+/// (`kcore::input`, `kcore::mouse`) and by the desktop scenario.
+fn input_tests(s: &mut Suite) {
+    section("input events");
+    s.expect_err(
+        "input events need event mode",
+        k::input_read(slot::CONSOLE),
+        Error::InvalidState,
+    );
+    s.expect_err(
+        "an input mode that does not exist",
+        k::input_mode(slot::CONSOLE, 2),
+        Error::InvalidArgument,
+    );
+    s.expect_err(
+        "input mode u64::MAX",
+        k::input_mode(slot::CONSOLE, u64::MAX),
+        Error::InvalidArgument,
+    );
+    s.expect_err(
+        "switching the input mode needs READ on the console",
+        k::input_mode(CONSOLE_W, abi::input::EVENTS),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "rights are checked before the mode",
+        k::input_mode(CONSOLE_W, 2),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "reading input events needs READ on the console",
+        k::input_read(CONSOLE_W),
+        Error::PermissionDenied,
+    );
+    s.expect_err(
+        "the input mode of something that is not a console",
+        k::input_mode(slot::ENTROPY, abi::input::EVENTS),
+        Error::WrongType,
+    );
+    s.expect_err(
+        "input events through something that is not a console",
+        k::input_read(slot::ENTROPY),
+        Error::WrongType,
+    );
+    if k::retype(slot::UNTYPED, abi::obj::NOTIFICATION, NTFN).is_err() {
+        s.check("create a notification for input", false, "retype failed");
+        return;
+    }
+    let bound = k::console_notify(slot::CONSOLE, Some(NTFN));
+    let events = k::input_mode(slot::CONSOLE, abi::input::EVENTS);
+    let empty = k::input_read(slot::CONSOLE);
+    s.check(
+        "switch console input to events, with nothing queued",
+        bound.is_ok() && events.is_ok() && empty.is_ok_and(|e| e.is_empty()),
+        "input_read returns no event, at once",
+    );
+    s.check(
+        "no typed line in event mode",
+        matches!(k::console_read(slot::CONSOLE), Ok(None)),
+        "console_read returns none",
+    );
+    let unknown = k::input_mode(slot::CONSOLE, 2);
+    s.check(
+        "an unknown mode leaves event mode as it is",
+        unknown == Err(Error::InvalidArgument) && k::input_read(slot::CONSOLE).is_ok(),
+        "refused with EINVAL; input_read still works",
+    );
+    s.check(
+        "the bound notification is not signalled without input",
+        k::notify_poll(NTFN) == Ok(0),
+        "neither switching nor reading signals it",
+    );
+    let lines = k::input_mode(slot::CONSOLE, abi::input::LINES);
+    s.check(
+        "switch console input back to lines",
+        lines.is_ok()
+            && k::input_read(slot::CONSOLE) == Err(Error::InvalidState)
+            && matches!(k::console_read(slot::CONSOLE), Ok(None)),
+        "input_read refused again; console_read works",
+    );
+    s.check(
+        "still not signalled after switching back",
+        k::notify_poll(NTFN) == Ok(0),
+        "no line was typed",
+    );
+    let _ = k::console_notify(slot::CONSOLE, None);
+    let _ = k::cap_delete(NTFN);
+}
+
+/// Creates a process from the sandbox image that waits on [`NTFN`] (with
+/// `READ` only) and returns once it is blocked.
+fn start_waiter(index: u64) -> bool {
+    let started = k::process_spawn(slot::IMAGE_SANDBOX, PAGE_A, PAGE_B).is_ok()
+        && k::thread_grant(PAGE_A, NTFN, sb::NOTIFICATION, Rights::READ, 0).is_ok()
+        && start_process(PAGE_A, PAGE_B, index, None, false)
+        && hello(index, mode::NOTIFY_WAIT);
+    started
+        && (0..1000).any(|_| {
+            k::yield_now();
+            k::cap_info(PAGE_A).is_ok_and(|i| i.detail == abi::thread_state::BLOCKED)
+        })
+}
+
+/// The exit code a process reported to the root task, if its report arrives.
+fn exit_code(index: u64) -> Option<u64> {
+    match k::recv(ENDPOINT, None) {
+        Ok(m)
+            if m.is_fault()
+                && m.badge == selftest::PROBE_FAULT_BADGE + index
+                && m.words[0] == abi::EXIT_VECTOR =>
+        {
+            Some(m.words[1])
+        }
+        _ => None,
+    }
+}
+
+/// Notifications between processes: a signal wakes a waiter in another
+/// address space, destroying a notification releases its waiters, and a waiter
+/// can be killed. Each test must end with no thread left waiting.
+fn notification_process_tests(s: &mut Suite, test_kernel: bool) {
+    section("notifications between processes");
+    if k::retype(slot::UNTYPED, abi::obj::NOTIFICATION, NTFN).is_err() {
+        s.check("create a notification", false, "retype failed");
+        return;
+    }
+    let badge = 0x5a00;
+    let index = NOTIFY_INDEX;
+    let woken = start_waiter(index)
+        && k::cap_mint(NTFN, NTFN_COPY, Rights::WRITE, badge).is_ok()
+        && k::notify_signal(NTFN_COPY).is_ok();
+    let _ = k::cap_delete(NTFN_COPY);
+    let code = if woken { exit_code(index) } else { None };
+    let _ = k::cap_delete(PAGE_A);
+    s.check(
+        "a signal wakes a process waiting in another address space",
+        code == Some(badge),
+        format_args!("it received {:#x}", code.unwrap_or(0)),
+    );
+
+    // Revoking takes the waiter's capability; deleting the last one destroys
+    // the notification while the process still waits on it.
+    let index = NOTIFY_INDEX + 1;
+    let started = start_waiter(index);
+    let destroyed = k::cap_revoke(NTFN).is_ok() && k::cap_delete(NTFN).is_ok();
+    let code = if started && destroyed {
+        exit_code(index)
+    } else {
+        None
+    };
+    let _ = k::cap_delete(PAGE_A);
+    s.check(
+        "destroying a notification releases the threads waiting on it",
+        code == Some(selftest::EXIT_WAIT_FAILED | Error::Dead as u64),
+        "the wait returned EDEAD",
+    );
+
+    // Kill a process blocked on a notification (the self-audit checks that the
+    // notification no longer queues it).
+    let index = NOTIFY_INDEX + 2;
+    let created = k::retype(slot::UNTYPED, abi::obj::NOTIFICATION, NTFN).is_ok();
+    let started = created && start_waiter(index);
+    let alive = k::kernel_stats(slot::CONSOLE).ok();
+    let killed = k::thread_kill(PAGE_A);
+    let gone = k::kernel_stats(slot::CONSOLE).ok();
+    let _ = k::cap_delete(PAGE_A);
+    // With no waiter left, the signal stays pending.
+    let pending = k::notify_signal(NTFN).is_ok() && k::notify_poll(NTFN) == Ok(1);
+    s.check(
+        "kill a process waiting on a notification",
+        started && killed.is_ok() && pending && (!test_kernel || one_process_gone(alive, gone, 3)),
+        "removed from the wait queue, everything reclaimed",
+    );
+    let _ = k::cap_delete(NTFN);
+}
+
 /// Kernel memory and object leaks, measured from the kernel's own counters.
 fn leak_tests(s: &mut Suite) {
     section("kernel resource leaks");
@@ -670,10 +1277,19 @@ fn leak_tests(s: &mut Suite) {
         let _ = k::cap_delete(LEAK + 1);
         let _ = k::cap_delete(LEAK);
         let _ = k::cap_delete(LEAK + 2);
+        // A notification, signalled through a badged copy and bound to the console.
+        let _ = k::retype(slot::UNTYPED, abi::obj::NOTIFICATION, LEAK);
+        let _ = k::cap_mint(LEAK, LEAK + 1, Rights::WRITE, round + 1);
+        let _ = k::notify_signal(LEAK + 1);
+        let _ = k::console_notify(slot::CONSOLE, Some(LEAK + 1));
+        let _ = k::console_notify(slot::CONSOLE, None);
+        let _ = k::cap_delete(LEAK);
+        let _ = k::cap_delete(LEAK + 1);
         // A delegated budget that is revoked together with what it paid for.
         let _ = k::cap_mint(slot::UNTYPED, LEAK, Rights::WRITE, 0);
         let _ = k::retype(LEAK, abi::obj::FRAME, LEAK + 1);
         let _ = k::retype(LEAK, abi::obj::ENDPOINT, LEAK + 2);
+        let _ = k::retype(LEAK, abi::obj::NOTIFICATION, LEAK + 3);
         let _ = k::vspace_map(slot::SELF_VSPACE, LEAK + 1, VA_LEAK, rw);
         let _ = k::cap_revoke(LEAK);
         let _ = k::cap_delete(LEAK);
@@ -693,7 +1309,7 @@ fn leak_tests(s: &mut Suite) {
     s.check(
         "400 object life cycles leave no kernel memory or objects behind",
         no_growth(before, after),
-        format_args!("{}", StatsLine(after.unwrap_or_default())),
+        StatsChange(before, after),
     );
 }
 
@@ -711,6 +1327,41 @@ fn no_growth(before: Option<KernelStats>, after: Option<KernelStats>) -> bool {
                 && a.endpoints == b.endpoints
         }
         _ => false,
+    }
+}
+
+/// What a leak check saw: the counters that differ between the two samples
+/// (`name before -> after`), or the last sample if none does.
+struct StatsChange(Option<KernelStats>, Option<KernelStats>);
+
+impl Display for StatsChange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (Some(b), Some(a)) = (self.0, self.1) else {
+            return f.write_str("the kernel's counters could not be read");
+        };
+        let fields = [
+            ("frames free", b.free_frames, a.free_frames),
+            ("heap bytes", b.heap_bytes, a.heap_bytes),
+            ("capabilities", b.capabilities, a.capabilities),
+            ("threads", b.threads, a.threads),
+            ("frame objects", b.frames, a.frames),
+            ("IPC objects", b.endpoints, a.endpoints),
+        ];
+        let mut changed = false;
+        for (name, before, after) in fields {
+            if before != after {
+                if changed {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{name} {before} -> {after}")?;
+                changed = true;
+            }
+        }
+        if changed {
+            Ok(())
+        } else {
+            write!(f, "{}", StatsLine(a))
+        }
     }
 }
 
@@ -852,8 +1503,15 @@ fn serve(client_badge: u64, fault_badge: u64, hello: [u64; 4], noise: bool) -> O
         }
         let reply = match msg.words[0] {
             selftest::HELLO => {
+                // Counters while the probe is certainly alive: once it has its
+                // answer it may run, and exit, before the root task runs again.
+                let alive = if hello[0] == mode::ZOMBIE {
+                    k::kernel_stats(slot::CONSOLE).ok()
+                } else {
+                    None
+                };
                 let _ = k::reply(hello);
-                after_hello(hello[0], &mut served);
+                after_hello(hello[0], alive, &mut served);
                 continue;
             }
             _ if noise => [u64::MAX; 4],
@@ -881,8 +1539,9 @@ fn serve(client_badge: u64, fault_badge: u64, hello: [u64; 4], noise: bool) -> O
     }
 }
 
-/// Life-cycle tests act right after a probe has learned its role.
-fn after_hello(mode: u64, served: &mut Served) {
+/// Life-cycle tests act right after a probe has learned its role; `alive` holds
+/// the kernel's counters from just before it was answered.
+fn after_hello(mode: u64, alive: Option<KernelStats>, served: &mut Served) {
     match mode {
         // Call the probe, which receives the call and dies without answering.
         mode::SERVER_DIES => {
@@ -890,7 +1549,6 @@ fn after_hello(mode: u64, served: &mut Served) {
         }
         // Let the probe run and exit while nobody receives its report.
         mode::ZOMBIE => {
-            let alive = k::kernel_stats(slot::CONSOLE).ok();
             let dead = settle(|now| alive.is_some_and(|a| now.capabilities < a.capabilities));
             served.zombie = (alive, dead);
         }
@@ -969,12 +1627,12 @@ fn run_sandbox(s: &mut Suite, layout: Option<KernelLayout>) {
     s.check(
         "2000 map/unmap cycles by the sandbox leak nothing",
         no_growth(m1, m2),
-        format_args!("{}", StatsLine(m2.unwrap_or_default())),
+        StatsChange(m1, m2),
     );
     s.check(
         "hitting the page-table quota leaks nothing",
         no_growth(m1, m3),
-        format_args!("{}", StatsLine(m3.unwrap_or_default())),
+        StatsChange(m1, m3),
     );
     // Dropping the last capability to the dead sandbox's address space returns
     // its memory to the kernel.
@@ -1000,7 +1658,7 @@ impl Display for Outcome {
         let [vector, error, address, _] = self.0;
         match vector {
             abi::EXIT_VECTOR if error == selftest::EXIT_NOT_APPLICABLE => {
-                f.write_str("not applicable: the CPU lacks the feature")
+                f.write_str("not applicable: this machine lacks the feature")
             }
             abi::EXIT_VECTOR if error == selftest::EXIT_ESCAPED => f.write_str("NOT STOPPED"),
             abi::EXIT_VECTOR => write!(f, "exited with {error:#x}"),
@@ -1020,6 +1678,7 @@ impl Display for Outcome {
 fn run_probes(s: &mut Suite, layout: &KernelLayout) {
     section("fault containment: one process per attack");
     let rwx = Rights::READ.union(Rights::WRITE).union(Rights::EXEC);
+    let screen = k::screen_info(slot::SCREEN).ok();
     let (mut min_freed, mut max_freed) = (u64::MAX, 0);
     let mut clean = true;
     for (i, probe) in selftest::PROBES.iter().enumerate() {
@@ -1065,6 +1724,26 @@ fn run_probes(s: &mut Suite, layout: &KernelLayout) {
                 && k::thread_grant(thread, slot::UNTYPED, sb::FUZZ_UNTYPED, Rights::WRITE, 0)
                     .is_ok();
         }
+        if probe.mode == mode::WRITE_SCREEN_STRIP && screen.is_some() {
+            // The screen, and the right to map it into the probe's own address
+            // space. (Without a screen the probe has nothing to attack.)
+            ready &= k::thread_grant(
+                thread,
+                slot::SCREEN,
+                sb::SCREEN,
+                Rights::READ.union(Rights::WRITE),
+                0,
+            )
+            .is_ok()
+                && k::thread_grant(
+                    thread,
+                    slot::PROBE_VSPACE_FIRST + i,
+                    sb::VSPACE,
+                    Rights::WRITE,
+                    0,
+                )
+                .is_ok();
+        }
         ready &= k::thread_start(thread).is_ok();
         let served = if ready {
             serve(
@@ -1100,6 +1779,14 @@ fn run_probes(s: &mut Suite, layout: &KernelLayout) {
             }
             Expect::FaultEither(a, b) => vector == a || vector == b,
             Expect::FaultOrNotApplicable(v) => vector == v || exited(selftest::EXIT_NOT_APPLICABLE),
+            Expect::ScreenFault { error: e } => match screen {
+                Some(info) => {
+                    vector == vector::PAGE_FAULT
+                        && address == selftest::SCREEN_VA + info.bytes
+                        && error == e
+                }
+                None => exited(selftest::EXIT_NOT_APPLICABLE),
+            },
             Expect::Exit(code) => exited(code),
         };
         s.check(
@@ -1385,10 +2072,13 @@ pub extern "C" fn _start(flags: u64) -> ! {
     };
     capability_tests(&mut s);
     kernel_interface_tests(&mut s, layout.is_some());
+    notification_tests(&mut s);
+    input_tests(&mut s);
     pointer_tests(&mut s);
     memory_tests(&mut s);
     copy_tests(&mut s);
     quota_tests(&mut s);
+    screen_tests(&mut s, layout.is_some());
     if layout.is_some() {
         leak_tests(&mut s);
     } else {
@@ -1408,6 +2098,7 @@ pub extern "C" fn _start(flags: u64) -> ! {
                 "probe processes exist in test kernels only",
             );
         }
+        notification_process_tests(&mut s, layout.is_some());
     }
     println!("==================================================================");
     if s.failed == 0 && s.skipped == 0 {
@@ -1425,7 +2116,12 @@ pub extern "C" fn _start(flags: u64) -> ! {
         );
     }
     println!("==================================================================");
-    if flags & abi::boot::SHELL != 0 {
+    if flags & abi::boot::DESKTOP != 0 {
+        // The shell takes over when the desktop cannot run or stops.
+        if desktop::run(layout, s.passed, s.failed) == desktop::Next::Shell {
+            shell::run(layout);
+        }
+    } else if flags & abi::boot::SHELL != 0 {
         shell::run(layout);
     }
     k::thread_exit(u64::from(s.failed))

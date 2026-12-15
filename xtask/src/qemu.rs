@@ -4,12 +4,14 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{Result, step, target_dir, write};
+use crate::qmp::{self, Qmp};
+use crate::screenshot::Image;
+use crate::{Result, read, step, target_dir, write};
 
 /// QEMU exit status for `outl(0xf4, 0x10)`: `(0x10 << 1) | 1` — clean shutdown.
 pub const EXIT_SUCCESS: i32 = 33;
@@ -118,8 +120,9 @@ fn find_ovmf(qemu: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
 
 /// Builds the QEMU command line for booting `esp` (a directory with the boot
 /// partition's files, or a disk image, under `target/`).
-/// With `window`, QEMU shows the machine's screen in a window.
-fn command(esp: &Path, machine: &Machine<'_>, window: bool) -> Result<Command> {
+/// With `window`, QEMU shows the machine's screen in a window. With `qmp`,
+/// QEMU listens for QMP connections on that TCP port of the loopback interface.
+fn command(esp: &Path, machine: &Machine<'_>, window: bool, qmp: Option<u16>) -> Result<Command> {
     let qemu = find_qemu()?;
     let (code, vars) = find_ovmf(&qemu)?;
     let target = target_dir();
@@ -157,6 +160,10 @@ fn command(esp: &Path, machine: &Machine<'_>, window: bool) -> Result<Command> {
     if !window {
         cmd.args(["-display", "none"]);
     }
+    if let Some(port) = qmp {
+        cmd.arg("-qmp")
+            .arg(format!("tcp:127.0.0.1:{port},server=on,wait=off"));
+    }
     // A relative path avoids drive-letter colons, which the vvfat syntax cannot take.
     let esp_arg = esp_rel.to_string_lossy().replace('\\', "/");
     // A directory is served as a FAT volume by QEMU; a file is a disk image.
@@ -172,7 +179,7 @@ fn command(esp: &Path, machine: &Machine<'_>, window: bool) -> Result<Command> {
 /// the kernel's screen console in a QEMU window.
 pub fn run_interactive(esp: &Path, window: bool) -> Result<()> {
     step("booting in QEMU");
-    let st = command(esp, &Machine::default(), window)?
+    let st = command(esp, &Machine::default(), window, None)?
         .status()
         .map_err(|e| format!("starting QEMU: {e}"))?;
     match st.code() {
@@ -182,7 +189,7 @@ pub fn run_interactive(esp: &Path, window: bool) -> Result<()> {
 }
 
 /// The outcome of a headless boot.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Boot {
     /// QEMU's exit status (`None` if it had to be killed).
     pub exit: Option<i32>,
@@ -262,28 +269,11 @@ pub fn boot_scripted(
     Ok((boot, done))
 }
 
-fn boot_with_input(
-    esp: &Path,
-    machine: &Machine<'_>,
-    log_name: &str,
-    timeout: Duration,
-    echo: bool,
-    stop_on: Option<&str>,
-    script: &[(&str, &str)],
-) -> Result<Boot> {
-    let mut child = command(esp, machine, false)?
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .stdin(if script.is_empty() {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
-        .spawn()
-        .map_err(|e| format!("starting QEMU: {e}"))?;
-    let mut stdin = child.stdin.take();
-    let mut step = 0;
-    let stdout = child.stdout.take().ok_or("no QEMU stdout")?;
+/// How long the guest must have been silent before a script step types.
+pub const TYPING_PAUSE: Duration = Duration::from_millis(500);
+
+/// Hands QEMU's output (the guest's serial line) to the receiver line by line.
+fn read_lines(stdout: ChildStdout) -> Receiver<String> {
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
         for line in BufReader::new(stdout)
@@ -298,18 +288,42 @@ fn boot_with_input(
             }
         }
     });
+    rx
+}
+
+fn boot_with_input(
+    esp: &Path,
+    machine: &Machine<'_>,
+    log_name: &str,
+    timeout: Duration,
+    echo: bool,
+    stop_on: Option<&str>,
+    script: &[(&str, &str)],
+) -> Result<Boot> {
+    let mut child = command(esp, machine, false, None)?
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .stdin(if script.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .spawn()
+        .map_err(|e| format!("starting QEMU: {e}"))?;
+    let mut stdin = child.stdin.take();
+    let mut step = 0;
+    let rx = read_lines(child.stdout.take().ok_or("no QEMU stdout")?);
 
     let deadline = Instant::now() + timeout;
-    let mut boot = Boot {
-        exit: None,
-        raw: Vec::new(),
-        log: Vec::new(),
-        timed_out: false,
-    };
+    let mut boot = Boot::default();
     let mut stopped = false;
+    // The text a script step waits for has appeared (since `last_output`).
+    let mut ready = false;
+    let mut last_output = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
+                last_output = Instant::now();
                 if echo {
                     let mut out = std::io::stdout().lock();
                     let _ = out.write_all(line.as_bytes());
@@ -317,13 +331,9 @@ fn boot_with_input(
                 }
                 let clean = strip_escapes(&line);
                 stopped = stop_on.is_some_and(|needle| clean.contains(needle));
-                if let (Some((wait, send)), Some(stdin)) = (script.get(step), stdin.as_mut())
-                    && clean.contains(wait)
-                {
-                    let _ = stdin.write_all(send.as_bytes());
-                    let _ = stdin.flush();
-                    step += 1;
-                }
+                ready |= script
+                    .get(step)
+                    .is_some_and(|(wait, _)| clean.contains(wait));
                 boot.raw.push(line);
                 boot.log.push(clean);
                 if stopped {
@@ -332,6 +342,17 @@ fn boot_with_input(
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        // Type like a person: only once the guest has finished answering, so
+        // that it really waits for input (and its kernel can idle).
+        if ready
+            && last_output.elapsed() >= TYPING_PAUSE
+            && let (Some((_, send)), Some(stdin)) = (script.get(step), stdin.as_mut())
+        {
+            let _ = stdin.write_all(send.as_bytes());
+            let _ = stdin.flush();
+            step += 1;
+            ready = false;
         }
         if Instant::now() > deadline {
             boot.timed_out = true;
@@ -346,4 +367,254 @@ fn boot_with_input(
     }
     let _ = write(&target_dir().join(log_name), boot.raw.join("\n").as_bytes());
     Ok(boot)
+}
+
+/// How long QEMU may take to open its QMP port.
+const QMP_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A machine driven like a person would drive it: the scenario reads the serial
+/// log as it arrives, waits for the lines it expects, and meanwhile presses
+/// keys, moves the mouse and takes screenshots through QMP.
+///
+/// Dropping a session stops QEMU and saves the log: a scenario that fails half
+/// way leaves no machine running.
+pub struct Session {
+    child: Child,
+    lines: Receiver<String>,
+    qmp: Qmp,
+    boot: Boot,
+    /// [`Session::wait_any`] has looked at the log lines before this index.
+    seen: usize,
+    /// When the guest last printed a line.
+    last_output: Instant,
+    /// QEMU's output has ended: it exited.
+    ended: bool,
+    /// The time limit of the whole boot.
+    limit: Duration,
+    deadline: Instant,
+    log_name: String,
+    stopped: bool,
+}
+
+impl Session {
+    /// Boots `esp` headless with a time limit for the whole boot, and connects
+    /// to QEMU's QMP server. The log is saved to `target/<log_name>`.
+    pub fn start(
+        esp: &Path,
+        machine: &Machine<'_>,
+        log_name: &str,
+        limit: Duration,
+    ) -> Result<Session> {
+        let port = qmp::free_port()?;
+        let mut child = command(esp, machine, false, Some(port))?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("starting QEMU: {e}"))?;
+        let lines = read_lines(child.stdout.take().ok_or("no QEMU stdout")?);
+        let running = || matches!(child.try_wait(), Ok(None));
+        let qmp = match Qmp::connect(port, QMP_START_TIMEOUT, running) {
+            Ok(qmp) => qmp,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        Ok(Session {
+            child,
+            lines,
+            qmp,
+            boot: Boot::default(),
+            seen: 0,
+            last_output: Instant::now(),
+            ended: false,
+            limit,
+            deadline: Instant::now() + limit,
+            log_name: log_name.to_string(),
+            stopped: false,
+        })
+    }
+
+    /// The log so far.
+    pub fn boot(&self) -> &Boot {
+        &self.boot
+    }
+
+    /// Acts on the machine's keyboard and mouse through QMP. A failure counts
+    /// only while the machine runs: an action can end it (the key that shuts it
+    /// down), and the rest of the action then has nothing to act on. Whether
+    /// the machine ended as it should is for the log to tell.
+    pub fn input(&mut self, act: impl FnOnce(&mut Qmp) -> Result<()>) -> Result<()> {
+        let Err(e) = act(&mut self.qmp) else {
+            return Ok(());
+        };
+        // QEMU closes the connection as it exits; its output ends right after.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && self.pump(Duration::from_millis(100)) {}
+        if self.ended { Ok(()) } else { Err(e) }
+    }
+
+    fn push(&mut self, line: String) {
+        self.last_output = Instant::now();
+        self.boot.log.push(strip_escapes(&line));
+        self.boot.raw.push(line);
+    }
+
+    /// Takes the lines QEMU printed, waiting up to `wait` for the first one.
+    /// `false` once QEMU's output has ended.
+    fn pump(&mut self, wait: Duration) -> bool {
+        if self.ended {
+            return false;
+        }
+        match self.lines.recv_timeout(wait) {
+            Ok(line) => {
+                self.push(line);
+                while let Ok(line) = self.lines.try_recv() {
+                    self.push(line);
+                }
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => true,
+            Err(RecvTimeoutError::Disconnected) => {
+                self.ended = true;
+                false
+            }
+        }
+    }
+
+    /// QEMU's exit status once its output has ended (`None` if it does not
+    /// exit within a few seconds after that).
+    fn exit_status(&mut self) -> Option<i32> {
+        for _ in 0..50 {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return status.code();
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        None
+    }
+
+    /// `true` once QEMU has exited.
+    pub fn has_exited(&self) -> bool {
+        self.ended
+    }
+
+    /// Makes [`Session::wait_any`] skip every line that has arrived so far;
+    /// returns their number (the index of the next line).
+    pub fn skip_seen(&mut self) -> usize {
+        self.seen = self.boot.log.len();
+        self.seen
+    }
+
+    /// Makes [`Session::wait_any`] look at the lines from index `line` on again.
+    pub fn rewind(&mut self, line: usize) {
+        self.seen = line.min(self.boot.log.len());
+    }
+
+    /// Waits for the next log line (after the lines this has returned or
+    /// skipped before) that contains one of `needles`; returns which one, and
+    /// the line. The error says why none came.
+    pub fn wait_any(&mut self, needles: &[&str], timeout: Duration) -> Result<(usize, String)> {
+        let deadline = (Instant::now() + timeout).min(self.deadline);
+        loop {
+            while let Some(line) = self.boot.log.get(self.seen) {
+                self.seen += 1;
+                if let Some(which) = needles.iter().position(|n| line.contains(n)) {
+                    return Ok((which, line.clone()));
+                }
+            }
+            if self.ended {
+                return Err(match self.exit_status() {
+                    Some(status) => format!("QEMU exited first, with status {status}"),
+                    None => "QEMU's output ended first".into(),
+                });
+            }
+            let now = Instant::now();
+            if now >= self.deadline {
+                self.boot.timed_out = true;
+                return Err(format!(
+                    "the boot's time limit ({} s) was reached",
+                    self.limit.as_secs()
+                ));
+            }
+            if now >= deadline {
+                return Err(format!("not within {} s", timeout.as_secs()));
+            }
+            self.pump((deadline - now).min(Duration::from_millis(100)));
+        }
+    }
+
+    /// Waits for the next log line that contains `needle` (see
+    /// [`Session::wait_any`]) and returns it.
+    pub fn wait_for(&mut self, needle: &str, timeout: Duration) -> Result<String> {
+        self.wait_any(&[needle], timeout)
+            .map(|(_, line)| line)
+            .map_err(|e| format!("`{}` did not appear: {e}", needle.trim()))
+    }
+
+    /// Waits until the guest has printed nothing for `quiet`, but no longer
+    /// than `timeout`.
+    pub fn settle(&mut self, quiet: Duration, timeout: Duration) {
+        let deadline = (Instant::now() + timeout).min(self.deadline);
+        while self.last_output.elapsed() < quiet
+            && Instant::now() < deadline
+            && self.pump(Duration::from_millis(50))
+        {}
+    }
+
+    /// Takes a screenshot, keeps it as `target/<name>.png` and returns it.
+    pub fn screenshot(&mut self, name: &str) -> Result<Image> {
+        // QEMU's working directory is the target directory.
+        let ppm = format!("{name}.ppm");
+        self.qmp.screendump(&ppm)?;
+        let path = target_dir().join(&ppm);
+        let data = read(&path)?;
+        let _ = fs::remove_file(&path);
+        let image = Image::from_ppm(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        write(&target_dir().join(format!("{name}.png")), &image.to_png())?;
+        Ok(image)
+    }
+
+    /// Waits until QEMU exits by itself, at most `timeout` (then it is
+    /// stopped), and returns the complete boot.
+    pub fn finish(mut self, timeout: Duration) -> Boot {
+        let deadline = (Instant::now() + timeout).min(self.deadline);
+        while self.pump(Duration::from_millis(100)) {
+            if Instant::now() >= deadline {
+                self.boot.timed_out = true;
+                break;
+            }
+        }
+        self.stop();
+        std::mem::take(&mut self.boot)
+    }
+
+    /// Stops QEMU if it still runs, records how it ended and saves the log.
+    fn stop(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
+        if self.ended {
+            self.boot.exit = self.exit_status();
+        } else {
+            // It had to be stopped: no exit status.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        while let Ok(line) = self.lines.try_recv() {
+            self.push(line);
+        }
+        let _ = write(
+            &target_dir().join(&self.log_name),
+            self.boot.raw.join("\n").as_bytes(),
+        );
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }

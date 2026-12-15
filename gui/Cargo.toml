@@ -1,0 +1,19 @@
+[package]
+name = "kalkan-gui"
+description = "The Kalkan desktop's window system and apps: pure, safe, host-testable Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "gui"
+path = "src/lib.rs"
+
+# No dependencies besides the ABI definitions: the desktop draws everything itself.
+[dependencies]
+kcore = { package = "kalkan-core", path = "../kcore", default-features = false }
+
+[lints]
+workspace = true

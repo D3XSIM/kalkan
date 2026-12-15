@@ -66,8 +66,8 @@ Boot module integrity (BLAKE2b-512):
 </details>
 
 <p align="center">
-  <img src="docs/assets/screen.png" width="720" alt="Kalkan's own screen console at the end of a run: all 154 security tests passed, object graph consistent, system shut down cleanly">
-  <br><sub>Kalkan's own screen console, with its own font (<code>cargo xtask run --window</code>).</sub>
+  <img src="docs/assets/desktop.png" width="720" alt="Kalkan's desktop: a Terminal window that listed the processes and ran an attack on kernel data, which the kernel stopped with a page fault; the taskbar shows 219 of 219 security tests passed; in the kernel's strip at the bottom, the kernel's own report of the kill">
+  <br><sub>The desktop (<code>cargo xtask run --window</code>): an untrusted process with five capabilities. The strip at the very bottom is the kernel's own — no process can draw there.</sub>
 </p>
 
 <p align="center">
@@ -96,9 +96,14 @@ CI checks — and the bootloader verifies every file in it against a BLAKE2b-512
 digest before running it. To build the same package yourself: `cargo xtask dist`.
 
 When the tests are done, Kalkan's shell waits for you: `help` lists the commands,
-`attacks` the 53 attacks, `attack 1` starts a fresh process that tries the first
+`attacks` the 54 attacks, `attack 1` starts a fresh process that tries the first
 one, `spin`, `ps` and `kill 1` start, list and kill a process, `caps` shows every
 capability the root task holds, and `exit` shuts down.
+
+Built from source, `cargo xtask run --window` boots into Kalkan's **desktop**
+instead: windows, a taskbar and a start menu, a Terminal with the same commands,
+a Task Manager, and a Security Center that runs any of the attacks with one
+click and shows how the kernel stopped it ([docs/DESKTOP.md](docs/DESKTOP.md)).
 
 **On a real machine:** write `kalkan-v0.3.0-usb.img` from the release page to a
 USB stick (with [Rufus](https://rufus.ie) or [balenaEtcher](https://etcher.balena.io),
@@ -126,19 +131,21 @@ and earns a place in the [hall of fame](SECURITY.md#hall-of-fame).
 | 🧪 **Policy you can test** | All access-control decisions live in [`kcore`](kcore/src/lib.rs): `#![forbid(unsafe_code)]`, zero dependencies, unit-tested and property-tested on the host, fuzzed in CI. |
 | 🧱 **Hardware hardening, verified at boot** | NX, SMEP, SMAP (never lifted), UMIP, CR0.WP, CR4.TSD, no user SIMD, W^X everywhere, non-executable physmap, guard pages, KASLR — and the kernel *checks* each one by inspecting its own control registers and page tables. Fail-closed if a mandatory protection is missing. |
 | 🔗 **Verified boot chain** | Pinned bootloader (tag + commit + BLAKE2b). The bootloader verifies kernel and modules; the kernel verifies modules **again** against digests compiled into it. Tampering is tested in CI. |
-| ⚔️ **Adversarial test suite** | 154 boot-time security checks: a sandbox with 70 escape attempts, **54 probe processes** that each try one hardware-level attack (kernel code, data, stack, heap and physmap **at their real, randomised addresses**, W^X, privileged instructions, ring-0 returns, hostile stack/flags, ...), **6 process life-cycle tests** and a **system call fuzzer** — run on three machine sizes and in both local APIC modes, plus a production-kernel check and fail-closed and boot-tampering scenarios. |
-| 🔍 **The kernel audits itself** | A built-in auditor recomputes every reference count, mapping counter, budget, queue, reply obligation and page-table entry from first principles, and walks every user page table to account for each present page. In test builds it runs after *every* trap — about 45 000 times per boot. |
+| ⚔️ **Adversarial test suite** | 219 boot-time security checks: a sandbox with 85 escape attempts, **54 probe processes** that each try one hardware-level attack (kernel code, data, stack, heap and physmap **at their real, randomised addresses**, W^X, privileged instructions, ring-0 returns, hostile stack/flags, a write past the screen into the kernel's strip, ...), **6 process life-cycle tests**, notification tests across processes and a **system call fuzzer** — run on three machine sizes, with and without a screen, and in both local APIC modes, plus a production-kernel check, fail-closed and boot-tampering scenarios, and the desktop driven with the mouse and the keyboard. |
+| 🖥️ **A desktop that holds five capabilities** | A Windows-like desktop — windows, taskbar, start menu, Terminal, Task Manager, and a Security Center that attacks the kernel on request — runs as an **untrusted** process: it may draw above the kernel's strip and read the keyboard and mouse, and must ask the root task for everything else. The strip at the bottom of the screen belongs to the kernel alone; no mapping can reach it, so what it says cannot be faked. |
+| 🔍 **The kernel audits itself** | A built-in auditor recomputes every reference count, mapping counter, budget, queue, reply obligation and page-table entry from first principles, and walks every user page table to account for each present page. In test builds it runs after *every* trap — about 50 000 times per boot. |
 | 📦 **Zero-dependency kernel** | No third-party crates in the kernel or its policy core; the supply chain is the Rust toolchain and one pinned bootloader binary. |
 
 ### By the numbers
 
 | Component | Lines of Rust* | `unsafe` |
 |---|---:|---|
-| `kcore` — policy core | ~2 900 (more than half of it tests) | **forbidden** |
-| `kernel/src/kernel` — objects, IPC, syscalls, loader, self-audit | ~1 800 | **denied** |
-| `kernel/src/arch` + `boot.rs` + `sync.rs` | ~1 250 | allowed, every block justified |
-| `kernel/src/mm` — memory management | ~1 050 | allowed, every block justified |
-| `user/` — root task, sandbox, probes, fuzzer | ~2 900 | attack code only |
+| `kcore` — policy core | ~4 700 (more than half of it tests) | **forbidden** |
+| `kernel/src/kernel` — objects, IPC, syscalls, loader, self-audit | ~2 500 | **denied** |
+| `kernel/src/arch` + `boot.rs` + `sync.rs` | ~2 050 | allowed, every block justified |
+| `kernel/src/mm` — memory management | ~1 100 | allowed, every block justified |
+| `user/` — root task, sandbox, probes, fuzzer, desktop | ~4 700 | attack code, and the desktop's copies to the screen |
+| `gui/` — the desktop's window system and apps | ~7 750 (and ~1 300 of tests) | **forbidden** |
 | Third-party crates in the kernel | 0 | — |
 
 <sub>*non-blank, non-comment lines</sub>
@@ -174,6 +181,9 @@ flowchart TB
   kernel-mode preemption, no lock juggling.
 * **Rendezvous IPC** with `send` / `recv` / `call` / `reply`, kernel-assigned
   badges, optional capability transfer and kernel-generated fault messages.
+* **Notifications** for asynchronous signals: badged bits that coalesce, never
+  block the signaller and never make the kernel allocate. A process waiting for
+  console input sleeps on one, and the kernel halts the CPU while nothing can run.
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -221,13 +231,13 @@ toolchain from `rust-toolchain.toml` is installed automatically.
 # Ubuntu/Debian:        sudo apt install qemu-system-x86 ovmf
 # macOS:                brew install qemu
 
-cargo xtask run      # build a test kernel and boot it in QEMU (--window: with its screen)
-cargo xtask test     # every security scenario (what CI runs, ~2.5 min)
+cargo xtask run      # build a test kernel and boot it in QEMU (--window: the desktop)
+cargo xtask test     # every security scenario (what CI runs, ~4 min)
 cargo xtask test --quick   # suite + one tamper test (~1 min)
 cargo xtask build    # a normal kernel (no test facilities)
 cargo xtask dist     # the demo package from the release page
 cargo xtask image    # the disk image for USB sticks from the release page
-cargo test -p kalkan-core   # host unit/property tests of the policy core
+cargo test -p kalkan-core -p kalkan-gui   # host tests: policy core, window system
 ```
 
 On Windows without Visual Studio, use the GNU host toolchain:
@@ -246,8 +256,10 @@ kernel/
   src/kernel/audit.rs   run-time self-audit of the whole object graph
 user/
   libkalkan/      system call library
-  init/           root task and the adversarial test suite
+  init/           root task: the adversarial test suite, the shell, the desktop's services
   sandbox/        the attacker: escape suite, 54 fault probes, life-cycle roles, fuzzer
+  desktop/        the desktop process: maps the screen, reads input, asks the root task
+gui/              the desktop's window system and apps (no unsafe, no heap; tested on the host)
 xtask/            build, run and test orchestration (cargo xtask)
 fuzz/             cargo-fuzz targets
 docs/             architecture, threat model, system calls, testing, building
@@ -257,11 +269,13 @@ docs/             architecture, threat model, system calls, testing, building
 
 | Layer | What it does | Command |
 |---|---|---|
-| Policy core | 54 host tests: exhaustive rights checks, a **differential test against an independent reference model** of the capability database, test vectors cross-checked with OpenSSL and Python's `hashlib`, ELF generators and mutation | `cargo test -p kalkan-core` |
+| Policy core | 87 host tests: exhaustive rights checks, a **differential test against an independent reference model** of the capability database, test vectors cross-checked with OpenSSL and Python's `hashlib`, ELF generators and mutation, keyboard and mouse decoders fed every byte in every state | `cargo test -p kalkan-core` |
+| Window system | 40 host tests against a fake root task: windows, menus, apps, every line of the desktop's log, and every partial redraw pixel-identical to a full one | `cargo test -p kalkan-gui` |
 | Stress | 1.9 million model steps, 2 million parser mutations | `cargo test -p kalkan-core --release -- --ignored` |
 | Fuzzing | libFuzzer targets for the ELF validator and the capability database | `cargo +nightly fuzz run elf` |
 | Static claims | No third-party packages, `unsafe` confined, no `stac`/`sysret`, CI pinned, docs match the ABI | `cargo xtask check` |
-| Whole system | 154 checks in QEMU with a test kernel auditing itself after every trap; 128 MiB, 256 MiB and 5 GiB of RAM; local APIC in x2APIC and xAPIC mode | `cargo xtask test` |
+| Whole system | 219 checks in QEMU with a test kernel auditing itself after every trap; 128 MiB, 256 MiB and 5 GiB of RAM; with and without a screen; local APIC in x2APIC and xAPIC mode | `cargo xtask test` |
+| Desktop | Driven with the mouse and the keyboard through QEMU's QMP: start menu, windows dragged to the pixel, an attack whose kill must show in the kernel's strip, shutdown — checked against its serial log and screenshots | `cargo xtask test` |
 | Production kernel | A kernel without the test facilities: no probe processes, no diagnostic system calls, no addresses in its log — and every test that does not need them passes | `cargo xtask test` |
 | Randomisation | Kernel image, direct map, kernel regions and user programs must move between boots | `cargo xtask test` |
 | Fail-closed | CPUs without NX, SMEP or SMAP must be refused | `cargo xtask test` |
@@ -289,10 +303,13 @@ Independent human review is the most valuable contribution you can make — see
 - [ ] SMP support (per-CPU kernel stacks, IPIs, TLB shootdown)
 - [x] Processes created from user space — from the boot images the kernel verified (`process_spawn`)
 - [ ] Budgeted process creation (Thread/VSpace retype) and a user-level ELF loader for other programs
-- [ ] IOMMU (VT-d/AMD-Vi) to confine DMA, user-space drivers via IRQ capabilities
+- [ ] IOMMU (VT-d/AMD-Vi) to confine DMA
 - [ ] Eager XSAVE so user space can use SIMD safely
 - [ ] KPTI for Meltdown-affected CPUs, CET shadow stacks, kernel CFI
-- [ ] Notification objects, timeouts, priorities
+- [x] Notification objects, an idle CPU, input readers that sleep (`console_notify`)
+- [x] A graphical desktop as an untrusted process: a screen capability with a kernel-only strip, keyboard and mouse events
+- [ ] IRQ capabilities: device interrupts delivered to user space as notifications, user-space drivers
+- [ ] Timeouts, priorities
 - [ ] Formal specification of the capability model
 
 ## Disclaimer

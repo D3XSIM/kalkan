@@ -6,7 +6,8 @@
 //! in kernel mode — and then returns to whichever thread the scheduler picked by
 //! overwriting the frame with that thread's saved registers. There are no kernel
 //! threads and no kernel-stack switching, which removes a whole class of
-//! concurrency bugs.
+//! concurrency bugs. When no thread can run, the kernel halts in [`idle`]
+//! between two events, never in the middle of one.
 //!
 //! Hardening on every entry:
 //! * `swapgs` only when coming from user mode, followed by `lfence` (SWAPGS
@@ -21,7 +22,7 @@
 
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::gdt::{USER_CS, USER_DS};
 
@@ -261,14 +262,36 @@ pub fn kernel_debug_traps() -> u64 {
     KERNEL_DEBUG_TRAPS.load(Ordering::Relaxed)
 }
 
+/// Set while the CPU idles in [`idle`], the only time the kernel takes
+/// interrupts.
+static IDLING: AtomicBool = AtomicBool::new(false);
+
+/// Halts the CPU until the next interrupt.
+///
+/// This is the only place where the kernel enables interrupts. The caller holds
+/// no lock and no thread is current; the interrupt is taken in kernel mode by
+/// [`kernel_trap`], which does nothing but acknowledge it (the caller then looks
+/// at the devices itself). `sti` takes effect after the following instruction,
+/// so no interrupt can slip in between `sti` and `hlt` and leave the CPU halted.
+pub fn idle() {
+    IDLING.store(true, Ordering::Relaxed);
+    // SAFETY: `sti; hlt; cli` only changes the interrupt flag and waits; the
+    // interrupt handler it lets in touches no state the caller relies on.
+    unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    IDLING.store(false, Ordering::Relaxed);
+}
+
 /// A trap taken while executing kernel code.
 ///
-/// The kernel runs with interrupts disabled, so the only possible causes are CPU
-/// exceptions — i.e. kernel bugs — or NMI / machine check / debug traps. Bugs are
-/// fatal: the kernel stops instead of continuing in a possibly corrupted state.
+/// The kernel runs with interrupts disabled, except while it [`idle`]s, so the
+/// only other possible causes are CPU exceptions — i.e. kernel bugs — or NMI /
+/// machine check / debug traps. Bugs are fatal: the kernel stops instead of
+/// continuing in a possibly corrupted state.
 fn kernel_trap(frame: &mut TrapFrame) {
     match frame.vector {
         SPURIOUS_VECTOR => {}
+        // The timer ended an idle period: acknowledge it, nothing else.
+        TIMER_VECTOR if IDLING.load(Ordering::Relaxed) => super::apic::eoi(),
         // A debug trap in kernel mode can only be a single-step or breakpoint that
         // leaked in from user space. It runs on its own IST stack, so it is
         // harmless: disarm it and continue.
