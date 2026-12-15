@@ -244,9 +244,9 @@ impl SecurityCenter {
         let ok = info.failed == 0 && total > 0 && through == 0;
         let head = client.top_rows(HEADER_H);
         let (top, bottom, accent): (Color, Color, Color) = if ok {
-            (0x11291d, 0x121a1b, theme::GREEN)
+            (0x0f3b30, 0x101a28, theme::GREEN)
         } else {
-            (0x301619, 0x1b1416, theme::RED)
+            (0x3d1624, 0x1a1220, theme::RED)
         };
         cv.gradient(head, top, bottom);
         cv.fill(
@@ -490,10 +490,10 @@ impl View for SecurityCenter {
             let hover =
                 matches!(ui.hover, Control::Row(h) | Control::RowButton(h) if i32::from(h) == row);
             if row as usize == self.selected {
-                inner.round_rect(r.inset(0, 2), 6, 0x1a2f4d, 255);
+                inner.round_rect(r.inset(0, 2), 8, 0x1b2c58, 255);
                 inner.fill(Rect::new(r.x, r.y + 11, 3, r.h - 22), theme::BLUE);
             } else if hover {
-                inner.round_rect(r.inset(0, 2), 6, theme::CONTROL, 255);
+                inner.round_rect(r.inset(0, 2), 8, theme::CONTROL, 255);
             }
             let ty = y + (ROW_H - 16) / 2;
             let num = Text::<4>::format(format_args!("{:>2}", e.n));

@@ -2,7 +2,7 @@
 
 Kalkan boots into a graphical desktop when the boot configuration says
 `cmdline: desktop` (`cargo xtask run --window`, the USB image): windows, a
-taskbar, a start menu and a few apps, driven by mouse and keyboard.
+a dock, a start menu and a few apps, driven by mouse and keyboard.
 
 The desktop is **not part of the kernel**, and it is **not trusted**. It is an
 ordinary process started from a verified boot image (`desktop`), holding exactly
@@ -30,12 +30,13 @@ production kernel has neither.)
 |  wallpaper, desktop icons, windows                            |
 |                                                               |
 |                                                               |
-+---------------------------------------------------------------+
-| [Kalkan]  [Terminal] [Task Manager]          172/172 passed   |  taskbar (desktop)
+|            ( Kalkan | Terminal  Tasks  Security  About )      |  the dock
+|                                              [ 172/172 passed ]|  status capsule
 +===============================================================+
 | kernel | [kernel] process 'job03' killed: page fault ...      |  strip (kernel only)
 +---------------------------------------------------------------+
 ```
+
 
 * **The kernel's strip** at the bottom is drawn by the kernel alone. The screen
   capability maps every row *above* it, page-aligned, so the desktop cannot
@@ -44,6 +45,16 @@ production kernel has neither.)
   screen mapping exists, the kernel's console shows its latest line in the
   strip; when the last mapping goes (the desktop exits or dies), the kernel's
   console takes the whole screen back.
+* **The look.** A deep indigo wallpaper with a glass shield, windows with
+  rounded corners, soft shadows and a lit title bar, and a floating dock and
+  status capsule of glass: panels are a dark tint over what is behind them, a
+  faint white gradient from above and a hairline of light around them. Every
+  shape is drawn per pixel from a signed distance (rounded rectangles, circles,
+  segments, a shield), in integers, so edges are smooth and nothing is stored
+  but code. The icons are rounded tiles lit from above with a white glyph.
+  Text is Roboto (the interface) and Roboto Mono (the terminal), baked into
+  anti-aliased coverage maps by `gui/tools/bake_font.py`; both are Apache 2.0
+  (see `gui/src/fontdata/NOTICE`).
 * **The desktop** never reads video memory. It composes each changed rectangle
   in ordinary memory, a band of rows at a time, and copies the result to the
   screen, so nothing flickers and a full frame never needs a full-screen buffer.
@@ -73,9 +84,9 @@ middle of the screen and stays on it.
   focuses its window. A newly opened window has the focus.
 * Alt+Tab switches to the window that had the focus before, as on Windows.
 * A window stays where it is dropped as long as its title bar remains on the
-  screen above the taskbar; the desktop pushes it back just enough otherwise.
+  screen above the dock; the desktop pushes it back just enough otherwise.
 * The Terminal numbers jobs like the shell: `job 1` is the first job slot.
-* Beyond these, the taskbar buttons restore, focus and minimize their windows,
+* Beyond these, the dock's buttons open, restore, focus and minimize their windows,
   a double click on a title bar maximizes, windows resize from their right and
   bottom edges, the desktop icons open with a double click, and every app has
   keys of its own (the Terminal's `help` lists its commands; `shutdown` is the

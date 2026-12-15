@@ -21,22 +21,32 @@ use crate::icons::{self, Icon};
 use crate::input::{self, Key, Press, Serial};
 use crate::system::{System, SystemInfo};
 use crate::text::Text;
-use crate::theme::{self, BUTTON_W, Color, GRIP, SHADOW, TASKBAR_H, TITLE_H, WINDOW_RADIUS};
+use crate::theme::{
+    self, BUTTON_W, Color, DOCK_H, GRIP, SHADOW, TASKBAR_H, TITLE_H, WINDOW_RADIUS,
+};
 use crate::wallpaper;
 
-/// Width of the start button.
-const START_W: i32 = 104;
-/// Widest a taskbar button for a window gets.
-const TASK_W: i32 = 176;
+/// Side of a button of the dock (the start button and one for each app).
+const TILE: i32 = 40;
+/// Space between the dock's edge and its buttons.
+const DOCK_PAD: i32 = 4;
+/// Space between two buttons of the dock.
+const DOCK_GAP: i32 = 4;
+/// Room the divider between the start button and the apps takes.
+const DOCK_SEP: i32 = 13;
+/// How far above the taskbar the dock's shadow reaches.
+const DOCK_SHADOW: i32 = 14;
+/// Height of the tray's capsule.
+const TRAY_H: i32 = 36;
 /// Size of the start menu.
-const MENU_W: i32 = 344;
-const MENU_H: i32 = 372;
+const MENU_W: i32 = 360;
+const MENU_H: i32 = 400;
 /// Entries of the start menu: the apps, then "Shut down".
 const MENU_ITEMS: usize = 5;
 const SHUT_DOWN: usize = 4;
 /// A desktop icon's cell.
 const CELL_W: i32 = 92;
-const CELL_H: i32 = 92;
+const CELL_H: i32 = 96;
 /// How far the pointer may move between the two clicks of a double click.
 const DOUBLE_CLICK_SLOP: i32 = 4;
 /// How far outside a window's right and bottom edges its resize area reaches.
@@ -156,9 +166,6 @@ pub struct Desktop {
     /// Open windows, bottom to top.
     order: [App; 4],
     order_len: usize,
-    /// Open windows in the order their taskbar buttons show.
-    tasks: [App; 4],
-    tasks_len: usize,
     /// Open windows, the one that had the focus last first (minimized ones
     /// last): the order Alt+Tab goes through.
     recent: [App; 4],
@@ -201,8 +208,6 @@ impl Desktop {
             windows: [Window::CLOSED; 4],
             order: [App::Terminal; 4],
             order_len: 0,
-            tasks: [App::Terminal; 4],
-            tasks_len: 0,
             recent: [App::Terminal; 4],
             recent_len: 0,
             focus: None,
@@ -270,11 +275,27 @@ impl Desktop {
         Rect::new(0, self.screen.h - TASKBAR_H, self.screen.w, TASKBAR_H)
     }
 
+    /// What the taskbar draws: its strip and the dock's shadow above it.
+    fn taskbar_area(&self) -> Rect {
+        let t = self.taskbar();
+        Rect::new(t.x, t.y - DOCK_SHADOW, t.w, t.h + DOCK_SHADOW)
+    }
+
+    /// The dock: a capsule in the middle of the taskbar that holds the start
+    /// button and a button for each app.
+    #[must_use]
+    pub fn dock(&self) -> Rect {
+        let t = self.taskbar();
+        let n = App::ALL.len() as i32;
+        let w = (2 * DOCK_PAD + TILE + DOCK_SEP + n * TILE + (n - 1) * DOCK_GAP).min(t.w);
+        Rect::new(t.x + (t.w - w) / 2, t.y + (t.h - DOCK_H) / 2, w, DOCK_H)
+    }
+
     /// The start button.
     #[must_use]
     pub fn start_button(&self) -> Rect {
-        let t = self.taskbar();
-        Rect::new(t.x + 6, t.y + 4, START_W, TASKBAR_H - 8)
+        let d = self.dock();
+        Rect::new(d.x + DOCK_PAD, d.y + (d.h - TILE) / 2, TILE, TILE)
     }
 
     /// The pointer's position.
@@ -388,7 +409,14 @@ impl Desktop {
 
     /// Everything a window's drawing can touch, shadow included.
     fn outer(&self, app: App) -> Rect {
-        self.frame(app).outset(SHADOW + 4)
+        // The shadow is thrown 8 pixels down.
+        let f = self.frame(app);
+        Rect::from_edges(
+            f.x - SHADOW - 2,
+            f.y - SHADOW - 2,
+            f.right() + SHADOW + 2,
+            f.bottom() + SHADOW + 10,
+        )
     }
 
     /// Title bar button `i` of `app`'s window: 0 minimize, 1 maximize, 2 close.
@@ -405,15 +433,13 @@ impl Desktop {
         Rect::new(w.x + 10, w.y + 10 + i as i32 * (CELL_H + 4), CELL_W, CELL_H)
     }
 
-    /// Taskbar button `i` (one for each open window, in the order they opened).
+    /// The dock's button for `app`: it opens the app, or brings its window
+    /// forward (or away, if it is in front already).
     #[must_use]
-    pub fn task_button(&self, i: usize) -> Rect {
-        let t = self.taskbar();
-        let x0 = self.start_button().right() + 8;
-        let room = self.tray().x - 8 - x0;
-        let n = self.tasks_len.max(1) as i32;
-        let w = TASK_W.min((room - 4 * (n - 1)) / n).max(40);
-        Rect::new(x0 + i as i32 * (w + 4), t.y + 4, w, TASKBAR_H - 8)
+    pub fn dock_button(&self, app: App) -> Rect {
+        let d = self.dock();
+        let x = d.x + DOCK_PAD + TILE + DOCK_SEP + app.index() as i32 * (TILE + DOCK_GAP);
+        Rect::new(x, d.y + (d.h - TILE) / 2, TILE, TILE)
     }
 
     fn tray_text(&self) -> Text<40> {
@@ -421,18 +447,19 @@ impl Desktop {
         Text::format(format_args!("{}/{total} passed", self.info.passed))
     }
 
-    /// The security status at the right end of the taskbar.
+    /// The security status: a capsule at the right end of the taskbar.
     #[must_use]
     pub fn tray(&self) -> Rect {
         let t = self.taskbar();
-        let w = 12 + 18 + 8 + font::width(self.tray_text().as_str(), Style::Regular) + 14;
-        Rect::new(t.right() - 6 - w, t.y + 4, w, TASKBAR_H - 8)
+        let w = 14 + 18 + 8 + font::width(self.tray_text().as_str(), Style::Regular) + 16;
+        Rect::new(t.right() - 12 - w, t.y + (t.h - TRAY_H) / 2, w, TRAY_H)
     }
 
     fn menu_rect(&self) -> Rect {
-        let t = self.taskbar();
-        let h = MENU_H.min(t.y - 8);
-        Rect::new(6, t.y - 8 - h, MENU_W.min(self.screen.w - 12), h)
+        let d = self.dock();
+        let h = MENU_H.min(d.y - 12);
+        let w = MENU_W.min(self.screen.w - 12);
+        Rect::new(self.screen.center_x() - w / 2, d.y - 12 - h, w, h)
     }
 
     /// Entry `i` of the start menu (the apps in [`App::ALL`] order, then
@@ -443,7 +470,7 @@ impl Desktop {
         if i == SHUT_DOWN {
             Rect::new(m.x + 8, m.bottom() - 8 - 44, m.w - 16, 44)
         } else {
-            Rect::new(m.x + 8, m.y + 80 + i as i32 * 56, m.w - 16, 52)
+            Rect::new(m.x + 8, m.y + 100 + i as i32 * 56, m.w - 16, 52)
         }
     }
 
@@ -472,16 +499,17 @@ impl Desktop {
                     .map_or(Target::Menu, Target::MenuItem);
             }
         }
-        if self.taskbar().contains_point(p) {
-            if self.start_button().contains_point(p) {
-                return Target::Start;
-            }
-            if self.tray().contains_point(p) {
-                return Target::Tray;
-            }
-            return (0..self.tasks_len)
-                .find(|&i| self.task_button(i).contains_point(p))
-                .map_or(Target::Taskbar, |i| Target::Task(self.tasks[i]));
+        if self.start_button().contains_point(p) {
+            return Target::Start;
+        }
+        if self.tray().contains_point(p) {
+            return Target::Tray;
+        }
+        if self.dock().contains_point(p) {
+            return App::ALL
+                .into_iter()
+                .find(|&app| self.dock_button(app).contains_point(p))
+                .map_or(Target::Taskbar, Target::Task);
         }
         for app in self.visible().rev() {
             let f = self.frame(app);
@@ -532,9 +560,7 @@ impl Desktop {
         match t {
             Target::Icon(app) => self.icon_cell(app.index()),
             Target::Start => self.start_button(),
-            Target::Task(app) => (0..self.tasks_len)
-                .find(|&i| self.tasks[i] == app)
-                .map_or(Rect::EMPTY, |i| self.task_button(i)),
+            Target::Task(app) => self.dock_button(app),
             Target::Tray => self.tray(),
             Target::MenuItem(i) => self.menu_item(i),
             Target::Title(app)
@@ -595,7 +621,7 @@ impl Desktop {
     }
 
     fn damage_taskbar(&mut self) {
-        self.damage(self.taskbar());
+        self.damage(self.taskbar_area());
     }
 
     fn set_hover(&mut self) {
@@ -765,8 +791,6 @@ impl Desktop {
             maximized: false,
             frame,
         };
-        self.tasks[self.tasks_len] = app;
-        self.tasks_len += 1;
         match app {
             App::Terminal => self.terminal.reset(),
             App::TaskManager => self.taskmgr.reset(sys),
@@ -811,10 +835,6 @@ impl Desktop {
         self.windows[i] = Window::CLOSED;
         self.remove_from_order(app);
         self.forget_recent(app);
-        if let Some(t) = self.tasks[..self.tasks_len].iter().position(|&a| a == app) {
-            self.tasks.copy_within(t + 1..self.tasks_len, t);
-            self.tasks_len -= 1;
-        }
         if let Grab::Move { app: a, .. } | Grab::Resize { app: a, .. } | Grab::Thumb { app: a, .. } =
             self.grab
             && a == app
@@ -867,7 +887,7 @@ impl Desktop {
             self.menu = true;
             // Terminal is selected when the menu opens.
             self.menu_selected = Some(0);
-            self.damage(self.menu_rect().outset(SHADOW + 4));
+            self.damage(self.menu_rect().outset(SHADOW + 10));
             self.damage(self.start_button());
             sys.log(format_args!("menu open"));
             self.set_hover();
@@ -877,7 +897,7 @@ impl Desktop {
     fn close_menu(&mut self, sys: &mut dyn System) {
         if self.menu {
             self.menu = false;
-            self.damage(self.menu_rect().outset(SHADOW + 4));
+            self.damage(self.menu_rect().outset(SHADOW + 10));
             self.damage(self.start_button());
             sys.log(format_args!("menu close"));
             self.set_hover();
@@ -1280,7 +1300,7 @@ impl Desktop {
             Target::Start => self.toggle_menu(sys),
             Target::Task(app) => {
                 let i = app.index();
-                if self.windows[i].minimized {
+                if !self.windows[i].open || self.windows[i].minimized {
                     self.open(app, sys);
                 } else if self.focus == Some(app) {
                     self.minimize(app, sys);
@@ -1437,10 +1457,10 @@ impl Desktop {
                 self.draw_window(cv, app);
             }
         }
-        if self.taskbar().intersects(clip) {
+        if self.taskbar_area().intersects(clip) {
             self.draw_taskbar(cv);
         }
-        if self.menu && self.menu_rect().outset(SHADOW + 4).intersects(clip) {
+        if self.menu && self.menu_rect().outset(SHADOW + 10).intersects(clip) {
             self.draw_menu(cv);
         }
         if self.shutting_down {
@@ -1458,16 +1478,17 @@ impl Desktop {
             let selected = self.selected_icon == Some(app);
             let hover = self.hover == Target::Icon(app);
             if selected {
-                cv.round_rect(cell, 6, theme::BLUE, 60);
-                cv.round_frame(cell, 6, theme::BLUE, 110);
+                cv.round_rect(cell, 10, theme::BLUE, 46);
+                cv.round_frame(cell, 10, theme::BLUE, 120);
             } else if hover {
-                cv.round_rect(cell, 6, theme::WHITE, 22);
+                cv.round_rect(cell, 10, theme::WHITE, 20);
+                cv.round_frame(cell, 10, theme::WHITE, 30);
             }
-            let s = 44;
+            let s = 48;
             icons::draw(
                 cv,
                 app.icon(),
-                Rect::new(cell.x + (cell.w - s) / 2, cell.y + 8, s, s),
+                Rect::new(cell.x + (cell.w - s) / 2, cell.y + 7, s, s),
             );
             // The name, on up to two lines, with a soft shadow.
             let name = app.name();
@@ -1482,8 +1503,8 @@ impl Desktop {
                 }
                 let w = font::width(line, Style::Regular);
                 let x = cell.x + (cell.w - w) / 2;
-                let y = cell.y + 58 + k as i32 * 15;
-                font::draw(cv, x + 1, y + 1, line, theme::BLACK, Style::Regular);
+                let y = cell.y + 60 + k as i32 * 15;
+                font::draw(cv, x, y + 1, line, 0x03050c, Style::Regular);
                 font::draw(cv, x, y, line, theme::TEXT_BRIGHT, Style::Regular);
             }
         }
@@ -1494,29 +1515,29 @@ impl Desktop {
         let radius = self.radius(app);
         let focused = self.focus == Some(app);
         if radius > 0 {
-            cv.shadow(
-                f.offset(0, 4),
-                radius,
-                SHADOW,
-                if focused { 120 } else { 80 },
-            );
+            cv.drop_shadow(f, 8, radius, SHADOW, if focused { 150 } else { 96 });
         }
         let view = self.view(app);
         cv.round_rect(f, radius, view.bottom(), 255);
-        // The title bar.
+        // The title bar, lit from above.
         let bar = f.top_rows(TITLE_H);
-        let title_color = if focused {
-            theme::TITLE_FOCUSED
+        let (lit, dim) = if focused {
+            (0x1d2644, 0x151c32)
         } else {
-            theme::TITLE_UNFOCUSED
+            (0x131a2b, 0x0f1526)
         };
         {
             let mut t = cv.region(bar);
-            t.round_rect(
+            t.round_paint(
                 Rect::new(f.x, f.y, f.w, TITLE_H + radius + 1),
                 radius,
-                title_color,
-                255,
+                (lit, 255),
+                (dim, 255),
+            );
+            t.blend(
+                Rect::new(f.x + 1, f.y + TITLE_H - 1, f.w - 2, 1),
+                theme::BLACK,
+                80,
             );
         }
         let text_color = if focused {
@@ -1524,16 +1545,16 @@ impl Desktop {
         } else {
             theme::TEXT_DIM
         };
-        icons::draw(cv, app.icon(), Rect::new(f.x + 10, f.y + 6, 16, 16));
+        icons::draw(cv, app.icon(), Rect::new(f.x + 12, f.y + 7, 18, 18));
         let buttons_x = f.right() - 3 * BUTTON_W;
         font::draw_fitted(
             cv,
-            f.x + 34,
-            f.y + 6,
+            f.x + 38,
+            f.y + (TITLE_H - font::CELL_H) / 2,
             app.name(),
-            buttons_x - f.x - 40,
+            buttons_x - f.x - 46,
             text_color,
-            Style::Regular,
+            Style::Bold,
         );
         for i in 0..3 {
             self.draw_title_button(cv, app, i, focused, radius);
@@ -1561,10 +1582,9 @@ impl Desktop {
                 view.render(&mut c, client, &ui);
             }
         }
-        // A hairline around it all.
+        // A hairline of light around it all.
         if radius > 0 {
-            let border = if focused { 0x3d444d } else { theme::BORDER };
-            cv.round_frame(f, radius, border, 255);
+            cv.round_frame(f, radius, theme::WHITE, if focused { 56 } else { 26 });
         }
     }
 
@@ -1580,14 +1600,14 @@ impl Desktop {
         };
         let hover = self.hover == target;
         let pressed = self.pressed == target && hover;
-        let bg: Option<Color> = match (i, hover, pressed) {
-            (2, true, true) => Some(0x9e2216),
-            (2, true, false) => Some(theme::CLOSE_HOVER),
-            (_, true, true) => Some(theme::CONTROL_DOWN),
-            (_, true, false) => Some(theme::CONTROL_HOVER),
+        let bg: Option<(Color, u8)> = match (i, hover, pressed) {
+            (2, true, true) => Some((0xb52a3f, 255)),
+            (2, true, false) => Some((theme::CLOSE_HOVER, 255)),
+            (_, true, true) => Some((theme::WHITE, 14)),
+            (_, true, false) => Some((theme::WHITE, 26)),
             _ => None,
         };
-        if let Some(bg) = bg {
+        if let Some((bg, a)) = bg {
             let mut c = cv.region(r);
             if i == 2 {
                 // Follow the window's round top right corner.
@@ -1595,10 +1615,10 @@ impl Desktop {
                     Rect::new(r.x - radius, r.y, r.w + radius, r.h + radius),
                     radius,
                     bg,
-                    255,
+                    a,
                 );
             } else {
-                c.fill(r, bg);
+                c.blend(r, bg, a);
             }
         }
         let color = if i == 2 && hover {
@@ -1615,11 +1635,11 @@ impl Desktop {
             0 => cv.fill(Rect::new(cx - 5, cy, 10, 1), color),
             1 => {
                 if self.windows[app.index()].maximized {
-                    cv.frame(Rect::new(cx - 5, cy - 3, 8, 8), color, 255);
-                    cv.fill(Rect::new(cx - 3, cy - 5, 8, 1), color);
-                    cv.fill(Rect::new(cx + 4, cy - 5, 1, 8), color);
+                    cv.round_frame(Rect::new(cx - 5, cy - 3, 8, 8), 2, color, 255);
+                    cv.fill(Rect::new(cx - 2, cy - 5, 6, 1), color);
+                    cv.fill(Rect::new(cx + 4, cy - 5, 1, 6), color);
                 } else {
-                    cv.frame(Rect::new(cx - 5, cy - 5, 10, 10), color, 255);
+                    cv.round_frame(Rect::new(cx - 5, cy - 5, 10, 10), 2, color, 255);
                 }
             }
             _ => {
@@ -1643,103 +1663,97 @@ impl Desktop {
     }
 
     fn draw_taskbar(&self, cv: &mut Canvas<'_>) {
-        let t = self.taskbar();
-        cv.blend(t, 0x0b0f15, 225);
-        cv.fill(t.top_rows(1), 0x2a313b);
-        // The start button.
-        let s = self.start_button();
-        let start_bg = if self.menu {
-            Some((theme::BLUE_STRONG, 70))
-        } else if self.pressed == Target::Start {
-            Some((theme::CONTROL_DOWN, 255))
-        } else if self.hover == Target::Start {
-            Some((theme::WHITE, 24))
-        } else {
-            None
-        };
-        if let Some((c, a)) = start_bg {
-            cv.round_rect(s, 6, c, a);
-        }
-        icons::draw(cv, Icon::Kalkan, Rect::new(s.x + 12, s.y + 5, 22, 22));
-        font::draw(
-            cv,
-            s.x + 42,
-            s.y + 8,
-            "Kalkan",
-            theme::TEXT_BRIGHT,
-            Style::Bold,
-        );
-        // A button for each window.
-        for i in 0..self.tasks_len {
-            let app = self.tasks[i];
-            let r = self.task_button(i);
-            let focused = self.focus == Some(app);
-            let minimized = self.windows[app.index()].minimized;
-            let hover = self.hover == Target::Task(app);
-            if focused {
-                cv.round_rect(r, 6, theme::WHITE, if hover { 34 } else { 26 });
-            } else if hover {
-                cv.round_rect(r, 6, theme::WHITE, 18);
+        let clip = cv.clip();
+        let dock = self.dock();
+        if dock.outset(DOCK_SHADOW + GLASS_DROP).intersects(clip) {
+            glass(cv, dock, 16, DOCK_SHADOW);
+            // The start button.
+            let s = self.start_button();
+            let start = if self.menu {
+                Some((theme::BLUE, 60))
+            } else if self.pressed == Target::Start {
+                Some((theme::WHITE, 14))
+            } else if self.hover == Target::Start {
+                Some((theme::WHITE, 26))
+            } else {
+                None
+            };
+            if let Some((c, a)) = start {
+                cv.round_rect(s, 12, c, a);
             }
-            icons::draw(cv, app.icon(), Rect::new(r.x + 10, r.y + 7, 18, 18));
-            let color = if minimized {
-                theme::TEXT_DIM
-            } else {
-                theme::TEXT_BRIGHT
-            };
-            font::draw_fitted(
-                cv,
-                r.x + 36,
-                r.y + 8,
-                app.name(),
-                r.w - 44,
-                color,
-                Style::Regular,
+            icons::draw(cv, Icon::Kalkan, Rect::new(s.x + 7, s.y + 7, 26, 26));
+            cv.blend(
+                Rect::new(s.right() + DOCK_SEP / 2 - 1, dock.y + 13, 1, DOCK_H - 26),
+                theme::WHITE,
+                40,
             );
-            let (w, c) = if focused {
-                (18, theme::BLUE)
-            } else {
-                (6, theme::TEXT_FAINT)
-            };
-            cv.round_rect(
-                Rect::new(r.x + (r.w - w) / 2, r.bottom() - 3, w, 3),
-                1,
-                c,
-                255,
-            );
+            // A button for each app, with a mark under it while it runs.
+            for app in App::ALL {
+                let r = self.dock_button(app);
+                let w = self.windows[app.index()];
+                let focused = w.open && !w.minimized && self.focus == Some(app);
+                let target = Target::Task(app);
+                if self.pressed == target && self.hover == target {
+                    cv.round_rect(r, 12, theme::WHITE, 12);
+                } else if focused {
+                    cv.round_rect(r, 12, theme::WHITE, 24);
+                } else if self.hover == target {
+                    cv.round_rect(r, 12, theme::WHITE, 18);
+                }
+                icons::draw(cv, app.icon(), Rect::new(r.x + 6, r.y + 4, 28, 28));
+                if w.open {
+                    let (mark, color, a) = if focused {
+                        (16, theme::BLUE, 255)
+                    } else if w.minimized {
+                        (4, theme::TEXT_FAINT, 200)
+                    } else {
+                        (5, theme::TEXT_DIM, 255)
+                    };
+                    cv.round_rect(
+                        Rect::new(r.x + (r.w - mark) / 2, r.bottom() - 5, mark, 3),
+                        1,
+                        color,
+                        a,
+                    );
+                }
+            }
         }
         // The security status.
         let tray = self.tray();
-        if self.hover == Target::Tray {
-            cv.round_rect(tray, 6, theme::WHITE, 18);
+        if tray.outset(DOCK_SHADOW + GLASS_DROP).intersects(clip) {
+            glass(cv, tray, 12, DOCK_SHADOW);
+            if self.hover == Target::Tray {
+                cv.round_rect(tray, 12, theme::WHITE, 18);
+            }
+            let ok = self.info.failed == 0 && self.info.passed > 0;
+            let icon = if ok { Icon::ShieldOk } else { Icon::ShieldFail };
+            icons::draw(cv, icon, Rect::new(tray.x + 14, tray.y + 9, 18, 18));
+            let color = if ok { theme::GREEN } else { theme::RED };
+            font::draw(
+                cv,
+                tray.x + 40,
+                tray.y + (tray.h - font::CELL_H) / 2,
+                self.tray_text().as_str(),
+                color,
+                Style::Regular,
+            );
         }
-        let ok = self.info.failed == 0 && self.info.passed > 0;
-        let icon = if ok { Icon::ShieldOk } else { Icon::ShieldFail };
-        icons::draw(cv, icon, Rect::new(tray.x + 12, tray.y + 7, 18, 18));
-        let color = if ok { theme::GREEN } else { theme::RED };
-        font::draw(
-            cv,
-            tray.x + 38,
-            tray.y + 8,
-            self.tray_text().as_str(),
-            color,
-            Style::Regular,
-        );
     }
 
     fn draw_menu(&self, cv: &mut Canvas<'_>) {
         let m = self.menu_rect();
-        cv.shadow(m.offset(0, 4), 10, SHADOW, 140);
-        cv.round_rect(m, 10, 0x161b22, 250);
-        cv.round_frame(m, 10, 0x3d444d, 255);
+        cv.drop_shadow(m, 8, 18, SHADOW, 170);
+        cv.round_rect(m, 18, theme::GLASS, 246);
+        cv.round_paint(m, 18, (theme::WHITE, 16), (theme::WHITE, 3));
+        cv.round_frame(m, 18, theme::WHITE, 46);
         // On a small screen the menu is cut short.
         let cv = &mut cv.region(m.inset(1, 1));
         // The header: who we are.
-        icons::draw(cv, Icon::Kalkan, Rect::new(m.x + 20, m.y + 18, 38, 38));
+        icons::draw(cv, Icon::Kalkan, Rect::new(m.x + 22, m.y + 20, 38, 38));
         font::draw(
             cv,
-            m.x + 70,
-            m.y + 18,
+            m.x + 74,
+            m.y + 22,
             "Kalkan",
             theme::TEXT_BRIGHT,
             Style::Bold,
@@ -1747,101 +1761,119 @@ impl Desktop {
         let version = Text::<48>::format(format_args!("version {}", self.version));
         font::draw(
             cv,
-            m.x + 70,
-            m.y + 38,
+            m.x + 74,
+            m.y + 41,
             version.as_str(),
             theme::TEXT_DIM,
             Style::Regular,
         );
-        cv.fill(Rect::new(m.x + 16, m.y + 70, m.w - 32, 1), theme::BORDER);
+        cv.blend(Rect::new(m.x + 20, m.y + 72, m.w - 40, 1), theme::WHITE, 24);
+        font::draw(
+            cv,
+            m.x + 22,
+            m.y + 78,
+            "Apps",
+            theme::TEXT_FAINT,
+            Style::Regular,
+        );
         for i in 0..MENU_ITEMS {
             let r = self.menu_item(i);
             if !r.intersects(cv.clip()) {
                 continue;
             }
-            if self.menu_selected == Some(i) {
-                let pressed = self.pressed == Target::MenuItem(i);
-                cv.round_rect(
-                    r,
-                    6,
-                    if pressed {
-                        theme::CONTROL_DOWN
-                    } else {
-                        theme::CONTROL_HOVER
-                    },
-                    255,
-                );
-            }
-            if self.menu_selected == Some(i) {
-                cv.round_rect(Rect::new(r.x, r.y + 12, 3, r.h - 24), 1, theme::BLUE, 255);
+            let selected = self.menu_selected == Some(i);
+            let pressed = self.pressed == Target::MenuItem(i);
+            if selected {
+                if i == SHUT_DOWN {
+                    cv.round_rect(r, 10, theme::RED_STRONG, if pressed { 90 } else { 64 });
+                } else {
+                    cv.round_rect(r, 10, theme::WHITE, if pressed { 14 } else { 24 });
+                    cv.round_rect(
+                        Rect::new(r.x + 2, r.y + 14, 3, r.h - 28),
+                        1,
+                        theme::BLUE,
+                        255,
+                    );
+                }
             }
             if let Some(&app) = App::ALL.get(i) {
-                icons::draw(cv, app.icon(), Rect::new(r.x + 12, r.y + 10, 32, 32));
+                icons::draw(cv, app.icon(), Rect::new(r.x + 14, r.y + 8, 36, 36));
                 font::draw(
                     cv,
-                    r.x + 56,
-                    r.y + 8,
+                    r.x + 62,
+                    r.y + 9,
                     app.name(),
                     theme::TEXT_BRIGHT,
-                    Style::Regular,
+                    Style::Bold,
                 );
                 font::draw_fitted(
                     cv,
-                    r.x + 56,
-                    r.y + 27,
+                    r.x + 62,
+                    r.y + 28,
                     describe(app),
-                    r.w - 64,
+                    r.w - 70,
                     theme::TEXT_DIM,
                     Style::Regular,
                 );
             } else {
-                icons::draw(cv, Icon::Power, Rect::new(r.x + 16, r.y + 12, 20, 20));
+                icons::draw(cv, Icon::Power, Rect::new(r.x + 17, r.y + 10, 24, 24));
                 font::draw(
                     cv,
-                    r.x + 56,
+                    r.x + 62,
                     r.y + 14,
                     "Shut down",
                     theme::TEXT_BRIGHT,
-                    Style::Regular,
+                    Style::Bold,
                 );
             }
         }
         let sep = self.menu_item(SHUT_DOWN).y - 8;
-        cv.fill(Rect::new(m.x + 16, sep, m.w - 32, 1), theme::BORDER);
+        cv.blend(Rect::new(m.x + 20, sep, m.w - 40, 1), theme::WHITE, 24);
     }
 
     fn draw_shutdown(&self, cv: &mut Canvas<'_>) {
-        cv.blend(self.screen, theme::BLACK, 170);
+        cv.blend(self.screen, 0x02040a, 190);
         let card = Rect::new(
-            self.screen.center_x() - 170,
-            self.screen.center_y() - 60,
-            340,
-            120,
+            self.screen.center_x() - 180,
+            self.screen.center_y() - 64,
+            360,
+            128,
         );
-        if card.intersects(cv.clip()) {
-            cv.round_rect(card, 12, theme::SURFACE, 255);
-            cv.round_frame(card, 12, theme::BORDER, 255);
+        if card.outset(SHADOW + GLASS_DROP).intersects(cv.clip()) {
+            glass(cv, card, 18, SHADOW);
             icons::draw(
                 cv,
                 Icon::Kalkan,
-                Rect::new(card.x + 28, card.y + 32, 56, 56),
+                Rect::new(card.x + 30, card.y + 34, 60, 60),
             );
             font::draw(
                 cv,
-                card.x + 104,
-                card.y + 38,
+                card.x + 112,
+                card.y + 42,
                 "Shutting down ...",
                 theme::TEXT_BRIGHT,
                 Style::Bold,
             );
             font::draw(
                 cv,
-                card.x + 104,
-                card.y + 62,
+                card.x + 112,
+                card.y + 66,
                 "Stopping every process",
                 theme::TEXT_DIM,
                 Style::Regular,
             );
         }
     }
+}
+
+/// How far below a panel of glass its shadow is thrown.
+const GLASS_DROP: i32 = 4;
+
+/// A panel of glass: a deep tint over what is behind it, lit from above, with
+/// a hairline of light around it and a soft shadow `blur` pixels wide.
+fn glass(cv: &mut Canvas<'_>, r: Rect, radius: i32, blur: i32) {
+    cv.drop_shadow(r, GLASS_DROP, radius, blur, 120);
+    cv.round_rect(r, radius, theme::GLASS, 218);
+    cv.round_paint(r, radius, (theme::WHITE, 22), (theme::WHITE, 4));
+    cv.round_frame(r, radius, theme::WHITE, 42);
 }

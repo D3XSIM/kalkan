@@ -181,12 +181,18 @@ fn security_center() {
         s.open(App::Security);
         let win = s.desktop().window(App::Security).unwrap();
         // Run every attack, then look at the one that got through.
-        s.click(win.right() - 16 - 48, win.y + 28 + 108 + 24);
+        s.click(
+            win.right() - 16 - 48,
+            win.y + gui::theme::TITLE_H + 108 + 24,
+        );
         s.run_actions();
         for _ in 0..16 {
             s.key(gui::input::Key::Down);
         }
-        s.move_to(win.right() - 60, win.y + 28 + 108 + 48 + 36 * 3 + 18);
+        s.move_to(
+            win.right() - 60,
+            win.y + gui::theme::TITLE_H + 108 + 48 + 36 * 3 + 18,
+        );
         shoot(&mut s, &format!("desktop-security-{tag}.png"));
     }
 }

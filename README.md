@@ -66,7 +66,7 @@ Boot module integrity (BLAKE2b-512):
 </details>
 
 <p align="center">
-  <img src="docs/assets/desktop.png" width="720" alt="Kalkan's desktop: a Terminal window that listed the processes and ran an attack on kernel data, which the kernel stopped with a page fault; the taskbar shows 219 of 219 security tests passed; in the kernel's strip at the bottom, the kernel's own report of the kill">
+  <img src="docs/assets/desktop.png" width="720" alt="Kalkan's desktop: a Terminal window that listed the processes and ran an attack on kernel data, which the kernel stopped with a page fault; the status capsule shows 219 of 219 security tests passed; in the kernel's strip at the bottom, the kernel's own report of the kill">
   <br><sub>The desktop (<code>cargo xtask run --window</code>): an untrusted process with five capabilities. The strip at the very bottom is the kernel's own — no process can draw there.</sub>
 </p>
 
@@ -101,7 +101,7 @@ one, `spin`, `ps` and `kill 1` start, list and kill a process, `caps` shows ever
 capability the root task holds, and `exit` shuts down.
 
 Built from source, `cargo xtask run --window` boots into Kalkan's **desktop**
-instead: windows, a taskbar and a start menu, a Terminal with the same commands,
+instead: windows, a floating dock and a start menu, a Terminal with the same commands,
 a Task Manager, and a Security Center that runs any of the attacks with one
 click and shows how the kernel stopped it ([docs/DESKTOP.md](docs/DESKTOP.md)).
 
@@ -132,7 +132,7 @@ and earns a place in the [hall of fame](SECURITY.md#hall-of-fame).
 | 🧱 **Hardware hardening, verified at boot** | NX, SMEP, SMAP (never lifted), UMIP, CR0.WP, CR4.TSD, no user SIMD, W^X everywhere, non-executable physmap, guard pages, KASLR — and the kernel *checks* each one by inspecting its own control registers and page tables. Fail-closed if a mandatory protection is missing. |
 | 🔗 **Verified boot chain** | Pinned bootloader (tag + commit + BLAKE2b). The bootloader verifies kernel and modules; the kernel verifies modules **again** against digests compiled into it. Tampering is tested in CI. |
 | ⚔️ **Adversarial test suite** | 219 boot-time security checks: a sandbox with 85 escape attempts, **54 probe processes** that each try one hardware-level attack (kernel code, data, stack, heap and physmap **at their real, randomised addresses**, W^X, privileged instructions, ring-0 returns, hostile stack/flags, a write past the screen into the kernel's strip, ...), **6 process life-cycle tests**, notification tests across processes and a **system call fuzzer** — run on three machine sizes, with and without a screen, and in both local APIC modes, plus a production-kernel check, fail-closed and boot-tampering scenarios, and the desktop driven with the mouse and the keyboard. |
-| 🖥️ **A desktop that holds five capabilities** | A Windows-like desktop — windows, taskbar, start menu, Terminal, Task Manager, and a Security Center that attacks the kernel on request — runs as an **untrusted** process: it may draw above the kernel's strip and read the keyboard and mouse, and must ask the root task for everything else. The strip at the bottom of the screen belongs to the kernel alone; no mapping can reach it, so what it says cannot be faked. |
+| 🖥️ **A desktop that holds five capabilities** | A Windows-like desktop — windows, a glass dock, start menu, Terminal, Task Manager, and a Security Center that attacks the kernel on request — runs as an **untrusted** process: it may draw above the kernel's strip and read the keyboard and mouse, and must ask the root task for everything else. The strip at the bottom of the screen belongs to the kernel alone; no mapping can reach it, so what it says cannot be faked. |
 | 🔍 **The kernel audits itself** | A built-in auditor recomputes every reference count, mapping counter, budget, queue, reply obligation and page-table entry from first principles, and walks every user page table to account for each present page. In test builds it runs after *every* trap — about 50 000 times per boot. |
 | 📦 **Zero-dependency kernel** | No third-party crates in the kernel or its policy core; the supply chain is the Rust toolchain and one pinned bootloader binary. |
 

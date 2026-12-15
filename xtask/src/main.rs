@@ -2,11 +2,13 @@
 //!
 //! ```text
 //! cargo xtask build [--debug]   build everything and assemble the boot partition
-//! cargo xtask run   [--debug] [--window]
+//! cargo xtask run   [--debug] [--window [--windowed]]
 //!                               build a test kernel and boot it in QEMU (serial
 //!                               console on stdout); after the tests the shell
 //!                               waits for commands ("exit" shuts down); with
-//!                               --window, the screen shows the desktop instead
+//!                               --window, the screen shows the desktop instead,
+//!                               full screen (--windowed: in a window; the mouse
+//!                               can slip out over a window's edges)
 //! cargo xtask check             static checks of the project's security claims
 //! cargo xtask test  [--quick]   static checks + every QEMU scenario (what CI runs)
 //! cargo xtask test --only <scenario>
@@ -72,10 +74,18 @@ fn main() -> ExitCode {
         // In a window, the machine's screen shows the desktop; without one, the
         // serial console is all there is, and the shell runs on it.
         Some("run") => {
-            let window = flag("--window");
-            let cmdline = if window { "desktop" } else { "shell" };
+            let view = match (flag("--window"), flag("--windowed")) {
+                (_, true) => qemu::View::Window,
+                (true, false) => qemu::View::FullScreen,
+                (false, false) => qemu::View::Hidden,
+            };
+            let cmdline = if view == qemu::View::Hidden {
+                "shell"
+            } else {
+                "desktop"
+            };
             build(release, "qemu-exit,selftest", "esp", Some(cmdline))
-                .and_then(|esp| qemu::run_interactive(&esp, window))
+                .and_then(|esp| qemu::run_interactive(&esp, view))
         }
         Some("check") => checks::run(),
         Some("test") if only.is_some() => {
@@ -130,7 +140,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: cargo xtask <build|run|check|test|dist|image> [--debug] [--quick] [--window] \
-                 [--only <scenario>]"
+                 [--windowed] [--only <scenario>]"
             );
             return ExitCode::from(2);
         }

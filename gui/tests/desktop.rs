@@ -9,6 +9,7 @@ mod scene;
 use fake::Fake;
 use gui::apps::App;
 use gui::input::Key;
+use gui::theme;
 use kcore::abi::input::{key, modifier};
 use scene::Scene;
 
@@ -74,7 +75,9 @@ fn start_menu_by_mouse_and_keyboard() {
     let mut s = scene();
     assert!(s.log().is_empty());
     let start = s.desktop().start_button();
-    assert_eq!(start.bottom(), H - 4);
+    let dock = s.desktop().dock();
+    assert_eq!(start.bottom(), dock.bottom() - (dock.h - start.h) / 2);
+    assert!(dock.bottom() <= H && (dock.center_x() - W / 2).abs() <= 1);
     // Pinned at 0,0 first, like the QEMU test.
     s.move_to(-5000, -5000);
     assert_eq!((s.desktop().pointer().x, s.desktop().pointer().y), (0, 0));
@@ -340,7 +343,11 @@ fn dragging_a_window() {
     s.drag((f.x + 50, f.y + 10), (f.x + 50 + 2000, f.y + 10 + 2000));
     assert_eq!(
         s.log(),
-        [format!("move Terminal to {},{}", W - w, H - 40 - 28)]
+        [format!(
+            "move Terminal to {},{}",
+            W - w,
+            H - theme::TASKBAR_H - theme::TITLE_H
+        )]
     );
     let f = s.desktop().window(App::Terminal).unwrap();
     s.drag((f.x + 50, f.y + 10), (f.x + 50 - 3000, f.y + 10 - 3000));
@@ -434,7 +441,7 @@ fn minimize_maximize_restore() {
     assert!(s.log().is_empty());
     assert_consistent(&mut s);
     // Its taskbar button restores it.
-    let b = s.desktop().task_button(0);
+    let b = s.desktop().dock_button(App::Terminal);
     s.click(b.center_x(), b.center_y());
     assert_eq!(s.log(), ["focus Terminal"]);
     assert!(!s.desktop().is_minimized(App::Terminal));
@@ -502,7 +509,7 @@ fn security_center_runs_attacks() {
     let log = s.log();
     let (x, y, w, _) = opened(&log[0], "Security Center");
     // "Run all" runs every attack in turn and logs each ending.
-    s.click(x + w - 16 - 48, y + 28 + 108 + 24);
+    s.click(x + w - 16 - 48, y + theme::TITLE_H + 108 + 24);
     let log = s.log();
     assert_eq!(log.len(), 54, "{log:?}");
     assert_eq!(
@@ -516,7 +523,10 @@ fn security_center_runs_attacks() {
     assert_consistent(&mut s);
     // A single attack with its Run button (row 1 is attack 2).
     s.sys().attacks_run.clear();
-    s.click(x + w - 16 - 16 - 30, y + 28 + 108 + 48 + 36 + 18);
+    s.click(
+        x + w - 16 - 16 - 30,
+        y + theme::TITLE_H + 108 + 48 + 36 + 18,
+    );
     assert_eq!(
         s.log(),
         ["attack 2: killed: page fault at 0xffffffff80102000, error 0x5"]

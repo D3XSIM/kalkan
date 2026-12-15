@@ -270,33 +270,43 @@ pub struct ButtonLook {
     pub primary: bool,
 }
 
-/// Draws a push button.
+/// Draws a push button: the main action is a lit, accent-coloured tile; the
+/// others are quiet glass.
 pub fn button(cv: &mut Canvas<'_>, r: Rect, label: &str, look: ButtonLook) {
-    let (bg, border, text): (Color, Color, Color) = if look.disabled {
-        (theme::SURFACE, theme::SEPARATOR, theme::TEXT_FAINT)
-    } else if look.primary {
-        let bg = if look.pressed {
-            0x1a5fd0
+    const RADIUS: i32 = 8;
+    if look.disabled {
+        cv.round_rect(r, RADIUS, theme::CARD, 255);
+        cv.round_frame(r, RADIUS, theme::WHITE, 14);
+        font::draw_centered(cv, r, label, theme::TEXT_FAINT, Style::Regular);
+        return;
+    }
+    let (text, style) = if look.primary {
+        let (top, bottom) = if look.pressed {
+            (0x5a7ae8, 0x4558d2)
         } else if look.hover {
-            0x388bfd
+            (0x88abff, 0x6a86fa)
         } else {
-            theme::BLUE_STRONG
+            (theme::PRIMARY_TOP, theme::PRIMARY_BOTTOM)
         };
-        (bg, 0x388bfd, theme::WHITE)
+        cv.round_paint(r, RADIUS, (top, 255), (bottom, 255));
+        cv.round_paint(r, RADIUS, (theme::WHITE, 46), (theme::WHITE, 0));
+        cv.round_frame(r, RADIUS, theme::WHITE, 56);
+        (theme::WHITE, Style::Bold)
     } else {
-        let bg = if look.pressed {
-            theme::CONTROL_DOWN
+        let (bg, rim) = if look.pressed {
+            (theme::CONTROL_DOWN, 26)
         } else if look.hover {
-            theme::CONTROL_HOVER
+            (theme::CONTROL_HOVER, 52)
         } else {
-            theme::CONTROL
+            (theme::CONTROL, 34)
         };
-        (bg, 0x3d444d, theme::TEXT_BRIGHT)
+        cv.round_rect(r, RADIUS, bg, 255);
+        cv.round_paint(r, RADIUS, (theme::WHITE, 14), (theme::WHITE, 0));
+        cv.round_frame(r, RADIUS, theme::WHITE, rim);
+        (theme::TEXT_BRIGHT, Style::Regular)
     };
-    cv.round_rect(r, 6, border, 255);
-    cv.round_rect(r.inset(1, 1), 5, bg, 255);
     let r = if look.pressed { r.offset(0, 1) } else { r };
-    font::draw_centered(cv, r, label, text, Style::Regular);
+    font::draw_centered(cv, r, label, text, style);
 }
 
 /// Draws a scroll bar.
@@ -304,14 +314,14 @@ pub fn scrollbar(cv: &mut Canvas<'_>, s: &Scroll, hover: Control, pressed: Contr
     if !s.active() {
         return;
     }
-    cv.round_rect(s.track, s.track.w / 2, theme::BLACK, 40);
+    cv.round_rect(s.track, s.track.w / 2, theme::WHITE, 8);
     let thumb = s.thumb().inset(1, 0);
     let color = if pressed == Control::Thumb {
-        0x8b949e
+        0x8d97b4
     } else if hover == Control::Thumb {
-        0x6e7681
+        0x6d789a
     } else {
-        0x484f58
+        0x434f72
     };
     cv.round_rect(thumb, thumb.w / 2, color, 255);
 }

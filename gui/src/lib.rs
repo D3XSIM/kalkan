@@ -20,7 +20,8 @@ pub mod canvas;
 pub mod desktop;
 pub mod dirty;
 pub mod font;
-mod font_data;
+#[rustfmt::skip]
+mod fontdata;
 pub mod geom;
 pub mod icons;
 pub mod input;

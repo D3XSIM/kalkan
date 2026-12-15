@@ -53,7 +53,7 @@ impl View for About {
         cv.fill(client, theme::SURFACE);
         // The hero: a band with the shield, the name and the version.
         let hero = client.top_rows(HERO_H);
-        cv.gradient(hero, 0x15294a, theme::SURFACE);
+        cv.gradient(hero, 0x1d2b60, theme::SURFACE);
         icons::draw(
             cv,
             Icon::Kalkan,

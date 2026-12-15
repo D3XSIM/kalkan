@@ -120,9 +120,22 @@ fn find_ovmf(qemu: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
 
 /// Builds the QEMU command line for booting `esp` (a directory with the boot
 /// partition's files, or a disk image, under `target/`).
-/// With `window`, QEMU shows the machine's screen in a window. With `qmp`,
-/// QEMU listens for QMP connections on that TCP port of the loopback interface.
-fn command(esp: &Path, machine: &Machine<'_>, window: bool, qmp: Option<u16>) -> Result<Command> {
+/// What QEMU shows of the machine's screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// Nothing: tests read the serial line and, over QMP, take screenshots.
+    Hidden,
+    /// A window. QEMU keeps the mouse for itself once it is clicked, but the
+    /// pointer can still slip out over the window's edges (and over the host's
+    /// taskbar), and a click on the border takes the machine's pointer along.
+    Window,
+    /// The whole display: the pointer has no edge to slip over.
+    FullScreen,
+}
+
+/// With a `view`, QEMU shows the machine's screen. With `qmp`, QEMU listens
+/// for QMP connections on that TCP port of the loopback interface.
+fn command(esp: &Path, machine: &Machine<'_>, view: View, qmp: Option<u16>) -> Result<Command> {
     let qemu = find_qemu()?;
     let (code, vars) = find_ovmf(&qemu)?;
     let target = target_dir();
@@ -157,8 +170,14 @@ fn command(esp: &Path, machine: &Machine<'_>, window: bool, qmp: Option<u16>) ->
         fs::copy(&vars, &local).map_err(|e| format!("copying OVMF vars: {e}"))?;
         cmd.args(["-drive", "if=pflash,format=raw,file=ovmf-vars.fd"]);
     }
-    if !window {
-        cmd.args(["-display", "none"]);
+    match view {
+        View::Hidden => {
+            cmd.args(["-display", "none"]);
+        }
+        View::Window => {}
+        View::FullScreen => {
+            cmd.arg("-full-screen");
+        }
     }
     if let Some(port) = qmp {
         cmd.arg("-qmp")
@@ -175,11 +194,11 @@ fn command(esp: &Path, machine: &Machine<'_>, window: bool, qmp: Option<u16>) ->
     Ok(cmd)
 }
 
-/// Boots interactively with the serial console on stdout and, with `window`,
-/// the kernel's screen console in a QEMU window.
-pub fn run_interactive(esp: &Path, window: bool) -> Result<()> {
+/// Boots interactively with the serial console on stdout and, unless the
+/// `view` is hidden, the machine's screen in a QEMU window or full screen.
+pub fn run_interactive(esp: &Path, view: View) -> Result<()> {
     step("booting in QEMU");
-    let st = command(esp, &Machine::default(), window, None)?
+    let st = command(esp, &Machine::default(), view, None)?
         .status()
         .map_err(|e| format!("starting QEMU: {e}"))?;
     match st.code() {
@@ -300,7 +319,7 @@ fn boot_with_input(
     stop_on: Option<&str>,
     script: &[(&str, &str)],
 ) -> Result<Boot> {
-    let mut child = command(esp, machine, false, None)?
+    let mut child = command(esp, machine, View::Hidden, None)?
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .stdin(if script.is_empty() {
@@ -406,7 +425,7 @@ impl Session {
         limit: Duration,
     ) -> Result<Session> {
         let port = qmp::free_port()?;
-        let mut child = command(esp, machine, false, Some(port))?
+        let mut child = command(esp, machine, View::Hidden, Some(port))?
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .stdin(Stdio::null())

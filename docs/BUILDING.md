@@ -55,7 +55,8 @@ brew install qemu git
 | `cargo xtask test --quick` | The suite on the default machine and one tamper test (~1 min) |
 | `cargo xtask test --only <scenario>` | One scenario on the test kernel, without the static checks: `suite`, `shell`, `keyboard` or `desktop` |
 | `cargo xtask dist` | The demo package of the release page: a test kernel plus run scripts for Windows, Linux and macOS, in `target/dist/`. The scripts show no window, so the kernel starts the shell on the serial console |
-| `cargo xtask run --window` | Like `run`, with the machine's screen in a QEMU window: after the tests the kernel starts the desktop ([DESKTOP.md](DESKTOP.md)); the serial log stays on your terminal. Click into the window to give the machine the mouse; Ctrl+Alt+G gives it back |
+| `cargo xtask run --window` | Like `run`, with the machine's screen shown full screen by QEMU: after the tests the kernel starts the desktop ([DESKTOP.md](DESKTOP.md)); the serial log stays on your terminal. Click once to give the machine the mouse; Ctrl+Alt+G gives it back, Ctrl+Alt+F leaves full screen. Full screen because the mouse slips out over the edges of a window |
+| `cargo xtask run --windowed` | The same in an ordinary QEMU window, for when full screen is in the way (a second monitor, a screen recording) |
 | `cargo xtask build --debug` / `run --debug` | Same with a debug kernel |
 | `cargo test -p kalkan-core -p xtask` | Host tests of the policy core and the build tool |
 | `cargo test -p kalkan-core --release -- --ignored` | Stress tests (millions of model steps and mutations) |

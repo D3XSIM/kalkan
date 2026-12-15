@@ -1,19 +1,57 @@
-//! The wallpaper: a calm, dithered gradient with a soft glow, Kalkan's shield
-//! as a large, faint emblem and the word KALKAN below it. Every pixel is
-//! computed on the fly (there is no buffer to keep a picture in), with
+//! The wallpaper: a deep night with three soft lights (violet, blue and
+//! cyan), Kalkan's shield as a glass emblem and the word KALKAN below it. Every
+//! pixel is computed on the fly (there is no buffer to keep a picture in), with
 //! integer arithmetic only.
 
 use crate::canvas::Canvas;
+use crate::font::{self, Style};
 use crate::geom::Rect;
 use crate::sdf::{self, ONE};
 use crate::theme::{self, Color};
 
 /// Colour at the top of the screen.
-const TOP: Color = 0x10203a;
+const TOP: Color = 0x0c1531;
 /// Colour at the bottom.
-const BOTTOM: Color = 0x080b11;
-/// Colour of the glow behind the emblem.
-const GLOW: Color = 0x2a6fdb;
+const BOTTOM: Color = 0x060914;
+
+/// A soft light: where it sits and how far it reaches (percent of the
+/// screen's longer side, and of its width and height), its colour and how
+/// strongly it shines (0..=256).
+struct Light {
+    x: i64,
+    y: i64,
+    reach: i64,
+    color: Color,
+    strength: i64,
+}
+
+/// The three lights.
+const LIGHTS: [Light; 3] = [
+    // Violet, high on the right.
+    Light {
+        x: 84,
+        y: 6,
+        reach: 52,
+        color: 0x7a58ff,
+        strength: 92,
+    },
+    // Blue, behind the emblem.
+    Light {
+        x: 50,
+        y: 36,
+        reach: 38,
+        color: 0x2f62ff,
+        strength: 58,
+    },
+    // Cyan, low on the left.
+    Light {
+        x: 6,
+        y: 100,
+        reach: 46,
+        color: 0x14b8d0,
+        strength: 66,
+    },
+];
 
 /// A 4x4 ordered dither: the fraction each pixel adds before rounding down.
 const BAYER: [[i32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -21,35 +59,32 @@ const BAYER: [[i32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15,
 /// Where the emblem goes on a desktop of `area`.
 struct Layout {
     shield: Rect,
-    glow_x: i64,
-    glow_y: i64,
-    glow_r2: i64,
     word: Rect,
     letter_h: i32,
+    tagline_y: i32,
+    centre_x: i32,
 }
 
 fn layout(area: Rect) -> Layout {
     let h = (area.h * 30 / 100).clamp(40, 600);
     let w = h * 5 / 6;
     let cx = area.center_x();
-    let top = area.y + area.h * 20 / 100;
+    let top = area.y + area.h * 18 / 100;
     let shield = Rect::new(cx - w / 2, top, w, h);
-    let letter_h = (h * 13 / 100).max(10);
+    let letter_h = (h * 11 / 100).max(10);
     let word_w = word_width(letter_h);
     let word = Rect::new(
         cx - word_w / 2,
-        shield.bottom() + h * 16 / 100,
+        shield.bottom() + h * 14 / 100,
         word_w,
         letter_h,
     );
-    let r = i64::from(area.w.max(area.h)) * 55 / 100;
     Layout {
         shield,
-        glow_x: i64::from(cx),
-        glow_y: i64::from(shield.center_y()),
-        glow_r2: (r * r).max(1),
         word,
         letter_h,
+        tagline_y: word.bottom() + h * 9 / 100,
+        centre_x: cx,
     }
 }
 
@@ -60,45 +95,79 @@ pub fn draw(cv: &mut Canvas<'_>, area: Rect) {
         return;
     }
     let l = layout(area);
-    background(cv, area, clip, &l);
-    if l.shield.outset(4).intersects(clip) {
+    background(cv, area, clip);
+    if l.shield.outset(40).intersects(clip) {
         emblem(cv, l.shield);
     }
     if l.word.outset(4).intersects(clip) {
         word(cv, l.word, l.letter_h);
     }
+    let tagline = "A capability-based microkernel";
+    let w = font::width(tagline, Style::Regular);
+    let tag = Rect::new(l.centre_x - w / 2, l.tagline_y, w, 16);
+    if tag.intersects(clip) && area.h >= 360 {
+        font::draw(cv, tag.x, tag.y, tagline, theme::TEXT_DIM, Style::Regular);
+    }
 }
 
-fn background(cv: &mut Canvas<'_>, area: Rect, clip: Rect, l: &Layout) {
+/// A light as the integers the per-pixel loop needs.
+struct Lamp {
+    x: i64,
+    y: i64,
+    r2: i64,
+    /// `1 / r2` as a 32-bit fraction, so a light needs no division per pixel.
+    inv: i64,
+    color: [i64; 3],
+    strength: i64,
+}
+
+fn background(cv: &mut Canvas<'_>, area: Rect, clip: Rect) {
     let h = i64::from(area.h.max(1));
-    // 1 / r^2 as a 32-bit fraction, so the glow needs no division per pixel.
-    let inv = (1i64 << 32) / l.glow_r2;
-    let (top, bottom, glow) = (channels(TOP), channels(BOTTOM), channels(GLOW));
+    let reach = i64::from(area.w.max(area.h));
+    let lamps: [Lamp; 3] = core::array::from_fn(|i| {
+        let l = &LIGHTS[i];
+        let r = reach * l.reach / 100;
+        let r2 = (r * r).max(1);
+        Lamp {
+            x: i64::from(area.x) + i64::from(area.w) * l.x / 100,
+            y: i64::from(area.y) + h * l.y / 100,
+            r2,
+            inv: (1i64 << 32) / r2,
+            color: channels(l.color),
+            strength: l.strength,
+        }
+    });
+    let (top, bottom) = (channels(TOP), channels(BOTTOM));
     for y in clip.y..clip.bottom() {
         let t = (i64::from(y - area.y) * 256 / h).clamp(0, 256);
         // Each channel in 8.8 fixed point.
         let base: [i64; 3] = core::array::from_fn(|i| top[i] * (256 - t) + bottom[i] * t);
-        let dy = i64::from(y) - l.glow_y;
-        let dy2 = dy * dy;
+        let dy2: [i64; 3] = core::array::from_fn(|i| {
+            let dy = i64::from(y) - lamps[i].y;
+            dy * dy
+        });
         let dither = &BAYER[(y & 3) as usize];
         let Some((x0, row)) = cv.row(y, clip.x, clip.right()) else {
             continue;
         };
         for (x, p) in (x0..).zip(row.iter_mut()) {
-            let dx = i64::from(x) - l.glow_x;
-            let d2 = dx * dx + dy2;
-            let g = if d2 < l.glow_r2 {
-                let g = ((l.glow_r2 - d2) * inv) >> 24; // 0..=256
-                (g * g) >> 8
-            } else {
-                0
-            };
+            let mut c = base;
+            for (lamp, dy2) in lamps.iter().zip(dy2) {
+                let dx = i64::from(x) - lamp.x;
+                let d2 = dx * dx + dy2;
+                if d2 >= lamp.r2 {
+                    continue;
+                }
+                let g = ((lamp.r2 - d2) * lamp.inv) >> 24; // 0..=256
+                let g = (g * g) >> 8;
+                let k = g * lamp.strength / 256;
+                for (c, l) in c.iter_mut().zip(lamp.color) {
+                    *c += l * k;
+                }
+            }
             let d = i64::from(dither[(x & 3) as usize]) * 16 + 8;
-            let c: [u32; 3] = core::array::from_fn(|i| {
-                let v = base[i] + glow[i] * g * 40 / 256 + d;
-                (v >> 8).clamp(0, 255) as u32
-            });
-            *p = c[0] << 16 | c[1] << 8 | c[2];
+            let out: [u32; 3] = core::array::from_fn(|i| ((c[i] + d) >> 8).clamp(0, 255) as u32);
+            *p = out[0] << 16 | out[1] << 8 | out[2];
         }
     }
 }
@@ -111,39 +180,51 @@ fn channels(c: Color) -> [i64; 3] {
     ]
 }
 
+/// The emblem: a shield of glass, lit along its rim from blue to violet, with
+/// a halo around it and a ridge down the middle.
 fn emblem(cv: &mut Canvas<'_>, s: Rect) {
     let (ox, oy, w, h) = (sdf::px(s.x), sdf::px(s.y), sdf::px(s.w), sdf::px(s.h));
     let mid = s.center_x();
-    // The rim along the edge, and an inner line a tenth of the width inside.
-    let rim = (s.h / 90).max(1) * ONE + ONE / 2;
-    let inset = sdf::px((s.w / 10).max(3));
-    let bbox = s.outset(2).intersect(cv.clip());
+    let rim = (s.h / 110).max(1) * ONE + ONE / 2;
+    let inset = sdf::px((s.w / 11).max(3));
+    let halo = sdf::px((s.h / 5).max(8));
+    let bbox = s.outset(s.h / 5 + 2).intersect(cv.clip());
     for y in bbox.y..bbox.bottom() {
         let Some((x0, row)) = cv.row(y, bbox.x, bbox.right()) else {
             continue;
         };
         let py = sdf::center(y) - oy;
-        // The ridge fades out towards the point.
         let t = ((y - s.y) * 256 / s.h.max(1)).clamp(0, 256) as u32;
-        let ridge = 48 - t * 40 / 256;
+        // The ridge fades out towards the point.
+        let ridge = 70 - t * 60 / 256;
         for (x, p) in (x0..).zip(row.iter_mut()) {
             let d = sdf::shield(sdf::center(x) - ox, py, w, h);
-            if d >= ONE {
+            if d >= halo {
                 continue;
             }
-            // The body: a faint fill, lighter left of the ridge.
-            let level = if x < mid { 14 } else { 7 };
-            let mut c = theme::blend(*p, theme::WHITE, sdf::coverage(d) * level / 256);
-            let edge = sdf::stroke(d + rim / 2, rim) * 80 / 256;
-            if edge > 0 {
-                c = theme::blend(c, theme::BLUE, edge);
+            if d >= ONE {
+                // Outside: a halo that fades away over a fifth of the height.
+                let f = (halo - d) * 256 / halo;
+                let a = (f * f / 256) as u32 * 26 / 256;
+                *p = theme::blend(*p, theme::BLUE, a);
+                continue;
             }
-            let line = sdf::stroke(d + inset, ONE) * 45 / 256;
+            // The body: glass, brighter near the top.
+            let level = 30 - t * 22 / 256;
+            let mut c = theme::blend(*p, theme::WHITE, sdf::coverage(d) * level / 256);
+            // The rim runs from blue at the top to violet at the point.
+            let across = (((x - s.x) * 256 / s.w.max(1)) as u32).min(256);
+            let tone = theme::mix(theme::BLUE, theme::VIOLET, (t + across) / 2);
+            let edge = sdf::stroke(d + rim / 2, rim) * 150 / 256;
+            if edge > 0 {
+                c = theme::blend(c, tone, edge);
+            }
+            let line = sdf::stroke(d + inset, ONE) * 50 / 256;
             if line > 0 {
-                c = theme::blend(c, theme::BLUE, line);
+                c = theme::blend(c, tone, line);
             }
             if x == mid && d < -inset {
-                c = theme::blend(c, theme::BLUE, ridge);
+                c = theme::blend(c, theme::WHITE, ridge);
             }
             *p = c;
         }

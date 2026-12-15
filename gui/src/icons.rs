@@ -1,4 +1,7 @@
 //! Icons, drawn from shapes at any size, and the mouse pointer.
+//!
+//! The apps share one look: a rounded tile lit from above, with a white glyph
+//! on it. Kalkan's own mark, and the security status, are the shield.
 
 use crate::canvas::Canvas;
 use crate::geom::Rect;
@@ -56,77 +59,128 @@ impl Frame {
     }
 }
 
+/// The square of `r`'s shorter side, centred in `r`.
+fn square(r: Rect) -> Rect {
+    let s = r.w.min(r.h);
+    Rect::new(r.x + (r.w - s) / 2, r.y + (r.h - s) / 2, s, s)
+}
+
 /// Draws `icon` into the square `r`.
 pub fn draw(cv: &mut Canvas<'_>, icon: Icon, r: Rect) {
-    if !r.intersects(cv.clip()) {
+    // The edges are antialiased: they reach a pixel past the square.
+    if !r.outset(2).intersects(cv.clip()) {
         return;
     }
+    let r = square(r);
     match icon {
-        Icon::Terminal => terminal(cv, r),
-        Icon::TaskManager => task_manager(cv, r),
-        Icon::Security => {
-            shield(cv, r, theme::BLUE, theme::BLUE_STRONG);
-            check(cv, r, theme::WHITE);
+        Icon::Terminal => {
+            tile(cv, r, 0x364268, 0x141a31);
+            terminal(cv, r);
         }
-        Icon::About => about(cv, r),
+        Icon::TaskManager => {
+            tile(cv, r, 0x3ee8c6, 0x2e6bf0);
+            bars(cv, r);
+        }
+        Icon::Security => {
+            tile(cv, r, 0x8eacff, 0x6046ee);
+            let (x, y) = (r.x + r.w * 26 / 100, r.y + r.h * 20 / 100);
+            let (w, h) = (r.w * 48 / 100, r.h * 58 / 100);
+            shield_fill(cv, Rect::new(x, y, w, h), theme::WHITE, 255);
+            // The check, on the body of the shield.
+            let side = w * 112 / 100;
+            let (cx, cy) = (x + w / 2, y + h * 42 / 100);
+            let mark = Rect::new(cx - side / 2, cy - side / 2, side, side);
+            check(cv, mark, 0x5b5cf0, 1000);
+        }
+        Icon::About => {
+            tile(cv, r, 0x5cd4ff, 0x4d68ee);
+            info(cv, r);
+        }
         Icon::Kalkan => {
-            shield(cv, r, theme::BLUE, theme::BLUE_STRONG);
+            shield(cv, r, 0x93b5ff, 0x5a48ee);
             monogram(cv, r);
         }
         Icon::ShieldOk => {
-            shield(cv, r, 0x56d364, theme::GREEN_STRONG);
-            check(cv, r, theme::WHITE);
+            shield(cv, r, 0x7af5c4, 0x1ea974);
+            check(cv, r, theme::WHITE, 1000);
         }
         Icon::ShieldFail => {
-            shield(cv, r, 0xff8f87, theme::RED_STRONG);
+            shield(cv, r, 0xff93a8, 0xe0364f);
             cross(cv, r, theme::WHITE);
         }
         Icon::Power => power(cv, r),
     }
 }
 
-/// A shield filling the height of `r`: lighter on the left, darker on the
-/// right, like a ridge down the middle.
-pub fn shield(cv: &mut Canvas<'_>, r: Rect, left: Color, right: Color) {
+/// An app's tile: a rounded square lit from above, with a sheen and a rim.
+fn tile(cv: &mut Canvas<'_>, r: Rect, top: Color, bottom: Color) {
+    let radius = (r.w * 26 / 100).max(3);
+    cv.round_paint(r, radius, (top, 255), (bottom, 255));
+    if r.w >= 20 {
+        let sheen = Rect::new(r.x, r.y, r.w, r.h * 56 / 100);
+        cv.round_paint(sheen, radius, (theme::WHITE, 58), (theme::WHITE, 0));
+        cv.round_frame(r, radius, theme::WHITE, 34);
+    }
+}
+
+/// A shield filling the height of `r`: lit from above (`top` fades into
+/// `bottom`), with a lighter left half like a ridge down the middle.
+pub fn shield(cv: &mut Canvas<'_>, r: Rect, top: Color, bottom: Color) {
     let h = r.h.min(r.w * 6 / 5);
     let w = h * 5 / 6;
     let x0 = r.x + (r.w - w) / 2;
     let y0 = r.y + (r.h - h) / 2;
     let (fw, fh) = (sdf::px(w), sdf::px(h));
     let (ox, oy) = (sdf::px(x0), sdf::px(y0));
-    let mid = sdf::px(x0) + fw / 2;
+    let mid = ox + fw / 2;
     let bbox = Rect::new(x0 - 1, y0 - 1, w + 2, h + 2);
-    cv.shape(bbox, left, 255, |x, y| {
+    let cover = |x: i32, y: i32| {
+        sdf::coverage(sdf::shield(
+            sdf::center(x) - ox,
+            sdf::center(y) - oy,
+            fw,
+            fh,
+        ))
+    };
+    cv.shape(bbox, bottom, 255, cover);
+    cv.shape(bbox, top, 255, |x, y| {
+        let t = ((y - y0) * 256 / h.max(1)).clamp(0, 256) as u32;
+        cover(x, y) * (256 - t) / 256
+    });
+    cv.shape(bbox, theme::WHITE, 255, |x, y| {
         if sdf::center(x) < mid {
-            sdf::coverage(sdf::shield(
-                sdf::center(x) - ox,
-                sdf::center(y) - oy,
-                fw,
-                fh,
-            ))
+            cover(x, y) * 36 / 256
         } else {
             0
         }
     });
-    cv.shape(bbox, right, 255, |x, y| {
-        let cx = sdf::center(x);
-        let d = sdf::shield(cx - ox, sdf::center(y) - oy, fw, fh);
-        // Share the ridge pixel with the left half.
-        let part = (cx - mid + sdf::HALF).clamp(0, ONE) as u32;
-        sdf::coverage(d) * part / 256
-    });
     // A thin light rim along the top edge.
     if h >= 24 {
-        let rim = Rect::new(x0 + 1, y0, w - 2, 1);
-        cv.blend(rim, theme::WHITE, 70);
+        cv.blend(Rect::new(x0 + 1, y0, w - 2, 1), theme::WHITE, 90);
     }
 }
 
-fn check(cv: &mut Canvas<'_>, r: Rect, color: Color) {
+/// A plain shield in `rect` (its box, any proportions).
+fn shield_fill(cv: &mut Canvas<'_>, rect: Rect, color: Color, a: u8) {
+    let (fw, fh) = (sdf::px(rect.w), sdf::px(rect.h));
+    let (ox, oy) = (sdf::px(rect.x), sdf::px(rect.y));
+    cv.shape(rect.outset(1), color, a, |x, y| {
+        sdf::coverage(sdf::shield(
+            sdf::center(x) - ox,
+            sdf::center(y) - oy,
+            fw,
+            fh,
+        ))
+    });
+}
+
+/// A check mark in the middle of `r`, `per_mille`/1000 of its usual size.
+fn check(cv: &mut Canvas<'_>, r: Rect, color: Color, per_mille: i32) {
     let f = Frame::new(r);
-    let w = f.len(95).max(ONE + ONE / 2);
-    cv.line(f.at(310, 470), f.at(450, 610), w, color, 255);
-    cv.line(f.at(450, 610), f.at(700, 340), w, color, 255);
+    let w = (f.len(95) / 1000 * per_mille + f.len(95) % 1000 * per_mille / 1000).max(ONE + ONE / 2);
+    let k = |u: i32| 500 + (u - 500) * per_mille / 1000;
+    cv.line(f.at(k(310), k(470)), f.at(k(450), k(610)), w, color, 255);
+    cv.line(f.at(k(450), k(610)), f.at(k(700), k(340)), w, color, 255);
 }
 
 fn cross(cv: &mut Canvas<'_>, r: Rect, color: Color) {
@@ -146,90 +200,39 @@ fn monogram(cv: &mut Canvas<'_>, r: Rect) {
     cv.line(f.at(460, 430), f.at(640, 670), w, c, 255);
 }
 
+/// The Terminal's glyph: a prompt, a chevron and a cursor.
 fn terminal(cv: &mut Canvas<'_>, r: Rect) {
-    let s = r.w.min(r.h);
-    let body = Rect::new(r.x, r.y + s / 10, s, s - s / 5);
-    let radius = (s / 8).max(2);
-    cv.round_rect(body, radius, 0x30363d, 255);
-    let inner = body.inset(1, 1);
-    cv.round_rect(inner, radius - 1, 0x0d1117, 255);
-    // Title strip with three dots.
-    let strip = Rect::new(inner.x, inner.y, inner.w, (s / 7).max(2));
-    cv.round_rect(strip.offset(0, 0), radius - 1, 0x21262d, 255);
-    cv.fill(
-        Rect::new(
-            strip.x,
-            strip.y + strip.h / 2,
-            strip.w,
-            strip.h - strip.h / 2,
-        ),
-        0x21262d,
-    );
     let f = Frame::new(r);
-    if s >= 24 {
-        let dot = f.len(28);
-        let cy = sdf::px(strip.y) + sdf::px(strip.h) / 2;
-        for (i, color) in [0xff7b72u32, 0xd29922, 0x3fb950].into_iter().enumerate() {
-            let cx = sdf::px(inner.x) + f.len(90 + 70 * i as i32);
-            cv.disc(cx, cy, dot, color, 255);
-        }
-    }
-    // The prompt: a chevron and a cursor.
-    let w = f.len(80).max(ONE + ONE / 4);
-    cv.line(f.at(230, 420), f.at(380, 540), w, theme::GREEN, 255);
-    cv.line(f.at(380, 540), f.at(230, 660), w, theme::GREEN, 255);
-    cv.line(f.at(450, 680), f.at(700, 680), w, theme::TEXT, 255);
+    let w = f.len(88).max(ONE + ONE / 3);
+    cv.line(f.at(280, 340), f.at(450, 500), w, theme::GREEN, 255);
+    cv.line(f.at(450, 500), f.at(280, 660), w, theme::GREEN, 255);
+    cv.line(f.at(530, 690), f.at(740, 690), w, theme::TEXT_BRIGHT, 255);
 }
 
-fn task_manager(cv: &mut Canvas<'_>, r: Rect) {
-    let s = r.w.min(r.h);
-    let body = Rect::new(r.x, r.y + s / 10, s, s - s / 5);
-    let radius = (s / 8).max(2);
-    cv.round_rect(body, radius, 0x30363d, 255);
-    cv.round_rect(body.inset(1, 1), radius - 1, 0x161b22, 255);
-    let f = Frame::new(r);
-    // A graph line over a few bars.
-    let base = body.bottom() - (s / 6).max(2);
-    let bar_w = (s / 8).max(2);
-    for (i, (h, color)) in [
-        (30, theme::BLUE_STRONG),
-        (52, theme::BLUE),
-        (40, theme::BLUE_STRONG),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+/// The Task Manager's glyph: three bars.
+fn bars(cv: &mut Canvas<'_>, r: Rect) {
+    let s = r.w;
+    let base = r.y + s * 78 / 100;
+    let bar_w = (s * 14 / 100).max(2);
+    for (i, (h, a)) in [(30, 215u8), (52, 255), (40, 235)].into_iter().enumerate() {
         let bh = s * h / 100;
-        let bx = r.x + s * (22 + 22 * i as i32) / 100;
-        cv.fill(Rect::new(bx, base - bh, bar_w, bh), color);
-    }
-    let w = f.len(65).max(ONE + ONE / 4);
-    let pts = [(150, 560), (330, 400), (480, 470), (640, 290), (850, 330)];
-    for pair in pts.windows(2) {
-        cv.line(
-            f.at(pair[0].0, pair[0].1),
-            f.at(pair[1].0, pair[1].1),
-            w,
-            theme::GREEN,
-            255,
+        let bx = r.x + s * (24 + 22 * i as i32) / 100;
+        cv.round_rect(
+            Rect::new(bx, base - bh, bar_w, bh),
+            bar_w / 2,
+            theme::WHITE,
+            a,
         );
     }
 }
 
-fn about(cv: &mut Canvas<'_>, r: Rect) {
+/// The About app's glyph: an "i".
+fn info(cv: &mut Canvas<'_>, r: Rect) {
     let f = Frame::new(r);
-    let (cx, cy) = f.at(500, 500);
-    cv.disc(cx, cy, f.len(460), theme::BLUE_STRONG, 255);
-    cv.ring(cx, cy, f.len(440), f.len(40).max(ONE / 2), theme::BLUE, 255);
-    let w = f.len(110).max(ONE + ONE / 4);
-    cv.disc(
-        f.at(500, 300).0,
-        f.at(500, 300).1,
-        w * 7 / 10,
-        theme::WHITE,
-        255,
-    );
-    cv.line(f.at(500, 450), f.at(500, 720), w, theme::WHITE, 255);
+    let w = f.len(120).max(ONE + ONE / 2);
+    let (cx, cy) = f.at(500, 285);
+    cv.disc(cx, cy, w * 6 / 10, theme::WHITE, 255);
+    cv.line(f.at(500, 450), f.at(500, 735), w, theme::WHITE, 255);
 }
 
 fn power(cv: &mut Canvas<'_>, r: Rect) {

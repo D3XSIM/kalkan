@@ -332,7 +332,7 @@ impl View for TaskManager {
             let r = Rect::new(body.x + 1, y, body.w - 2, ROW_H);
             let selected = self.selected == Some(row);
             if selected {
-                inner.fill(r, 0x1a2f4d);
+                inner.fill(r, 0x1b2c58);
                 inner.fill(Rect::new(r.x, r.y + 6, 3, r.h - 12), theme::BLUE);
             } else if ui.hover == Control::Row(index as u16) {
                 inner.fill(r, theme::CONTROL);

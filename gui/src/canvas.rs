@@ -209,6 +209,49 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Fills `r` with rounded corners of `radius` pixels, painted from `top`
+    /// (colour and opacity 0..=255) in its first row to `bottom` in its last.
+    /// A vertical gradient of colour and of opacity at once: a lit tile, a
+    /// sheen fading away, a panel of glass.
+    pub fn round_paint(&mut self, r: Rect, radius: i32, top: (Color, u8), bottom: (Color, u8)) {
+        let area = r.intersect(self.clip);
+        if area.is_empty() {
+            return;
+        }
+        let radius = radius.clamp(0, r.w.min(r.h) / 2);
+        let (l, t, rt, b, rad) = (
+            sdf::px(r.x),
+            sdf::px(r.y),
+            sdf::px(r.right()),
+            sdf::px(r.bottom()),
+            sdf::px(radius),
+        );
+        let span_h = i64::from(r.h.max(2) - 1);
+        let ((c0, a0), (c1, a1)) = (top, bottom);
+        for y in area.y..area.bottom() {
+            let f = (i64::from(y - r.y) * 256 / span_h).clamp(0, 256) as u32;
+            let color = blend(c0, c1, f);
+            let a = (u32::from(a0) * (256 - f) + u32::from(a1) * f) / 256;
+            let a = alpha(a.min(255) as u8);
+            if a == 0 {
+                continue;
+            }
+            let corner = radius > 0 && (y < r.y + radius || y >= r.bottom() - radius);
+            let row = self.span(y, area.x, area.right());
+            for (x, p) in (area.x..).zip(row.iter_mut()) {
+                let c = if corner && (x < r.x + radius || x >= r.right() - radius) {
+                    let d = sdf::round_rect(sdf::center(x), sdf::center(y), l, t, rt, b, rad);
+                    sdf::coverage(d) * a / 256
+                } else {
+                    a
+                };
+                if c > 0 {
+                    *p = blend(*p, color, c);
+                }
+            }
+        }
+    }
+
     /// Draws a 1-pixel antialiased outline just inside the rounded rectangle `r`.
     pub fn round_frame(&mut self, r: Rect, radius: i32, color: Color, a: u8) {
         let radius = radius.clamp(0, r.w.min(r.h) / 2);
@@ -250,29 +293,36 @@ impl<'a> Canvas<'a> {
     /// A soft shadow under the rounded rectangle `r`: darkest at its edge,
     /// fading out over `blur` pixels, at most `strength` (0..=255) dark.
     pub fn shadow(&mut self, r: Rect, radius: i32, blur: i32, strength: u8) {
+        self.drop_shadow(r, 0, radius, blur, strength);
+    }
+
+    /// The shadow of the rounded rectangle `r` (which the caller draws
+    /// afterwards, over it), thrown `dy` pixels down.
+    pub fn drop_shadow(&mut self, r: Rect, dy: i32, radius: i32, blur: i32, strength: u8) {
         let blur = blur.max(1);
-        let area = r.outset(blur).intersect(self.clip);
+        let cast = r.offset(0, dy);
+        let area = cast.outset(blur).intersect(self.clip);
         if area.is_empty() {
             return;
         }
         let radius = radius.clamp(0, r.w.min(r.h) / 2);
         let (l, t, rt, b, rad) = (
-            sdf::px(r.x),
-            sdf::px(r.y),
-            sdf::px(r.right()),
-            sdf::px(r.bottom()),
+            sdf::px(cast.x),
+            sdf::px(cast.y),
+            sdf::px(cast.right()),
+            sdf::px(cast.bottom()),
             sdf::px(radius),
         );
         let range = i64::from(sdf::px(blur));
         let strength = i64::from(alpha(strength));
-        // Inside the rectangle (away from the corners) the shadow is hidden
-        // under whatever casts it: skip those pixels.
-        let hidden = r.inset(0, radius).union(r.inset(radius, 0));
+        // Inside the rectangle that casts it (away from the corners) the
+        // shadow is hidden under it: skip those pixels.
+        let hidden = [r.inset(0, radius), r.inset(radius, 0)];
         for y in area.y..area.bottom() {
             let mut x = area.x;
             while x < area.right() {
-                if hidden.contains(x, y) {
-                    x = hidden.right().min(area.right());
+                if let Some(under) = hidden.iter().find(|h| h.contains(x, y)) {
+                    x = under.right().min(area.right());
                     continue;
                 }
                 let d = sdf::round_rect(sdf::center(x), sdf::center(y), l, t, rt, b, rad);

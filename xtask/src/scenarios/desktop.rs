@@ -17,8 +17,8 @@ const LOG: &str = "kalkan-desktop.log";
 /// The attack the Terminal starts: "write to kernel data", number 5 in the
 /// list the `attacks` command prints (`selftest::PROBES`).
 const ATTACK: u32 = 5;
-/// A window's title bar is its top 28 pixels.
-const TITLE_BAR: i64 = 28;
+/// A window's title bar is its top 32 pixels.
+const TITLE_BAR: i64 = 32;
 /// How far the Terminal is dragged by its title bar.
 const DRAG: (i64, i64) = (120, 60);
 /// Rows at the bottom of the desktop kept clear of the dragged Terminal: the

@@ -6,7 +6,7 @@
 
 * **A graphical desktop** (`cmdline: desktop`, which `cargo xtask run --window`
   and the USB image boot): windows that move, resize, minimize and maximize, a
-  taskbar with a start button and a start menu, desktop icons, the shortcuts
+  floating dock with a start button and a start menu, desktop icons, the shortcuts
   people expect (Windows key, Alt+Tab, Alt+F4, Ctrl+Alt+T), and four apps — a
   Terminal with the shell's commands, a Task Manager, a Security Center that
   runs any of the 54 attacks in a new process with one click and shows how the
@@ -18,6 +18,18 @@
   a band of ordinary memory and copies it out. Its window system (`kalkan-gui`)
   is a library without `unsafe` code, a heap or dependencies. See
   [docs/DESKTOP.md](docs/DESKTOP.md).
+* **The desktop's look**: a midnight-indigo theme, a wallpaper of three soft
+  lights and a glass shield, windows with rounded corners, a lit title bar,
+  soft shadows and a hairline of light, a floating glass dock (with a mark under
+  each running app) and a status capsule, a start menu of glass, and one family
+  of icons — rounded tiles lit from above with a white glyph. Everything is
+  drawn per pixel from signed distances in integer arithmetic, so there are no
+  images in the binary. Text is **Roboto** and **Roboto Mono** (Apache-2.0,
+  Google), baked by `gui/tools/bake_font.py` into 104 KB of anti-aliased
+  coverage maps under `gui/src/fontdata/` with their licence notice: data, not
+  a Cargo package, so the no-third-party-crates claim holds. The kernel's own
+  console font and its strip are unchanged, on purpose: the strip stays
+  recognisable as the kernel's.
 * **The screen capability** (`screen_info`, `screen_map`, `screen_unmap`): maps
   the framebuffer — writable, never executable, write-combining — above **the
   kernel's strip**, a band at the bottom of the screen that only the kernel
@@ -53,6 +65,9 @@
   reporting a deadlock). The shutdown statistics count idle wake-ups.
 * `cargo xtask` honours `CARGO_TARGET_DIR`; `cargo xtask test --only <scenario>`
   runs one scenario (`suite`, `shell`, `keyboard`, `desktop`).
+* `cargo xtask run --window` shows the desktop full screen: in a window, the
+  mouse slipped out over the window's edges. `--windowed` keeps the window;
+  Ctrl+Alt+F leaves full screen, Ctrl+Alt+G gives the mouse back.
 
 ### Fixed
 
