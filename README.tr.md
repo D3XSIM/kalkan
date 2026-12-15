@@ -23,7 +23,7 @@ sandbox'tan kaçmaya çalıştığı saldırgan bir test paketiyle gelir.
 </p>
 
 <p align="center">
-  <img src="docs/assets/desktop.png" width="720" alt="Kalkan'ın masaüstü: süreçleri listeleyen ve çekirdek verisine saldırı başlatan bir Terminal penceresi; çekirdek saldırıyı sayfa hatasıyla durdurdu; görev çubuğunda 219 güvenlik testinden 219'u geçti yazıyor; en alttaki çekirdek şeridinde çekirdeğin kendi raporu">
+  <img src="docs/assets/desktop.png" width="720" alt="Kalkan'ın masaüstü: süreçleri listeleyen ve çekirdek verisine saldırı başlatan bir Terminal penceresi; çekirdek saldırıyı sayfa hatasıyla durdurdu; durum kapsülünde 219 güvenlik testinden 219'u geçti yazıyor; en alttaki çekirdek şeridinde çekirdeğin kendi raporu">
   <br><sub>Masaüstü (<code>cargo xtask run --window</code>): beş yetkiye sahip, güvenilmeyen bir süreç. En alttaki şerit çekirdeğindir — oraya hiçbir süreç çizemez.</sub>
 </p>
 
@@ -57,7 +57,7 @@ Testler bitince Kalkan'ın kabuğu seni bekler: `help` komutları listeler, `att
 elindeki bütün yetkileri gösterir; `exit` sistemi kapatır.
 
 Kaynaktan derlenince `cargo xtask run --window` bunun yerine Kalkan'ın
-**masaüstünü** açar: pencereler, görev çubuğu ve başlat menüsü, aynı komutları
+**masaüstünü** açar: pencereler, yüzen bir cam dock ve başlat menüsü, aynı komutları
 bilen bir Terminal, bir Görev Yöneticisi ve saldırıların her birini tek tıkla
 çalıştırıp çekirdeğin onu nasıl durdurduğunu gösteren bir Güvenlik Merkezi
 ([docs/DESKTOP.md](docs/DESKTOP.md)).
@@ -125,7 +125,7 @@ Yapabileceğin en değerli katkı, bağımsız bir insan incelemesidir.
   çekirdeği, "korumasız işlemcide açılmama", önyükleme kurcalama ve fare ile
   klavyeyle sürülen masaüstü senaryolarıyla çalışır.
 - 🖥️ **Beş yetkiyle yaşayan bir masaüstü** — Windows benzeri bir masaüstü
-  (pencereler, görev çubuğu, başlat menüsü, Terminal, Görev Yöneticisi ve
+  (pencereler, cam dock, başlat menüsü, Terminal, Görev Yöneticisi ve
   istendiğinde çekirdeğe saldıran bir Güvenlik Merkezi) **güvenilmeyen** bir süreç
   olarak çalışır: çekirdeğin şeridinin üstüne çizebilir, klavyeyi ve fareyi
   okuyabilir; gerisini kök görevden istemek zorundadır. Ekranın en altındaki
