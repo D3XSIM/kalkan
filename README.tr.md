@@ -4,7 +4,7 @@
 
 **x86-64 için Rust ile yazılmış, yetki (capability) tabanlı, güvenlik odaklı bir mikroçekirdek.**
 
-[English README](README.md) · [Mimari](docs/ARCHITECTURE.md) · [Tehdit modeli](docs/THREAT_MODEL.md) · [Sistem çağrıları](docs/SYSCALLS.md) · [Testler](docs/TESTING.md) · [Derleme](docs/BUILDING.md)
+[English README](README.md) · [Mimari](docs/ARCHITECTURE.md) · [Tehdit modeli](docs/THREAT_MODEL.md) · [Sistem çağrıları](docs/SYSCALLS.md) · [Testler](docs/TESTING.md) · [Derleme](docs/tr/BUILDING.md)
 
 </div>
 
@@ -149,7 +149,7 @@ cargo test -p kalkan-core   # politika çekirdeğinin birim/özellik testleri
 ```
 
 Linux: `sudo apt install qemu-system-x86 ovmf` · macOS: `brew install qemu`.
-Ayrıntılar: [docs/BUILDING.md](docs/BUILDING.md).
+Ayrıntılar: [docs/tr/BUILDING.md](docs/tr/BUILDING.md).
 
 ## Güvenlik modeli (özet)
 
